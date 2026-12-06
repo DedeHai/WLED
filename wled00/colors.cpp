@@ -735,12 +735,14 @@ struct GammaCurve {
 // gamma lookup tables used for color correction (filled on 1st use (cfg.cpp & set.cpp), updated in BusManager::updateGammaUse())
 uint8_t NeoGammaWLEDMethod::gammaT[256];
 uint8_t NeoGammaWLEDMethod::gammaT_inv[256];
+uint8_t NeoGammaWLEDMethod::gammaGen = 0;
 
 // re-calculates & fills gamma tables
 void NeoGammaWLEDMethod::calcGammaTable(float gamma)
 {
   const GammaCurve curve(gamma);
   curve.fillTables(gammaT, gammaT_inv);
+  gammaGen++;
 }
 
 uint8_t NeoGammaWLEDMethod::Correct(uint8_t value)

@@ -50,38 +50,49 @@ void WS2812FX::setUpMatrix() {
     if (_length > _logicalLength) _logicalLength = _length;
     _hasPanelGaps = false;
     _hasCustomFileMap = false;
+    _invMapPackedXY = false;
+    _realtimeMapFailed = false;
 
     d_free(customMappingTable);
     customMappingTable = nullptr;
     customMappingSize = 0;
-    d_free(_invMappingTable);
+    p_free(_invMappingTable);
     _invMappingTable = nullptr;
     _invMappingSize = 0;
 
     unsigned matrixSize = Segment::maxWidth * Segment::maxHeight;
 
-    // Only allocate _invMappingTable here if ESP8266 no-buffer mode or /2d-gaps.json is present.
+    // Only allocate _invMappingTable here if WLED_DISABLE_PHYSMAP or /2d-gaps.json is present.
     // Pure panel[] setups on _physMap builds compute phys<->log directly from panel[] with 0 mapping RAM.
-#ifndef WLED_DISABLE_GLOBAL_PIXELBUFFER
+#ifndef WLED_DISABLE_PHYSMAP
     if (!WLED_FS.exists(F("/2d-gaps.json"))) {
       _physMapHash = 0; // pure panel[] math needs no _invMappingTable
       return;
     }
 #endif
-    _invMappingTable = static_cast<uint16_t*>(d_malloc(sizeof(uint16_t) * _length)); // prefer DRAM for speed
+    _invMappingTable = static_cast<uint16_t*>(allocate_buffer(sizeof(uint16_t) * _length, BFRALLOC_PREFER_PSRAM));
 
     if (_invMappingTable) {
       _invMappingSize = _length;
+      const bool packXY =
+#ifdef WLED_DISABLE_PHYSMAP
+        (_length <= matrixSize); // pure 2D matrix: pack x|(y<<8) to avoid per-pixel div/mod on ESP8266
+#else
+        false;
+#endif
+      _invMapPackedXY = packXY;
       for (unsigned i = 0; i < _length; i++) {
-        _invMappingTable[i] = (i >= matrixSize) ? (uint16_t)i : 0xFFFFU;
+        _invMappingTable[i] = (!packXY && i >= matrixSize) ? (uint16_t)i : 0xFFFFU;
       }
-      buildPanelGapMap(_invMappingTable, _invMappingSize, false, &_hasPanelGaps);
+      buildPanelGapMap(_invMappingTable, _invMappingSize, false, &_hasPanelGaps, packXY);
 
       #ifdef WLED_DEBUG
       DEBUG_PRINT(F("Matrix invMap:"));
       for (unsigned i=0; i<_invMappingSize; i++) {
         if (!(i%Segment::maxWidth)) DEBUG_PRINTLN();
-        DEBUG_PRINTF_P(PSTR("%4d,"), _invMappingTable[i] < 0xFFFFU ? _invMappingTable[i] : -1);
+        uint16_t v = _invMappingTable[i];
+        int logVal = (v < 0xFFFFU) ? (packXY ? (int)((v >> 8) * Segment::maxWidth + (v & 0xFFu)) : (int)v) : -1;
+        DEBUG_PRINTF_P(PSTR("%4d,"), logVal);
         #if defined(CONFIG_IDF_TARGET_ESP32S2)
         delay(1); // on S2 the CDC output can crash without a delay
         #endif
@@ -97,8 +108,8 @@ void WS2812FX::setUpMatrix() {
       resetSegments();
     }
   }
-#ifndef WLED_DISABLE_GLOBAL_PIXELBUFFER
-    _physMapHash = 0; // force rebuild of _physMap
+#ifndef WLED_DISABLE_PHYSMAP
+  _physMapHash = 0; // force rebuild of _physMap
 #endif
 #else
   isMatrix = false; // no matter what config says
@@ -107,7 +118,7 @@ void WS2812FX::setUpMatrix() {
 
 
 #ifndef WLED_DISABLE_2D
-void WS2812FX::buildPanelGapMap(uint16_t* table, size_t tableLen, bool forward, bool* outHasGaps) const {
+void WS2812FX::buildPanelGapMap(uint16_t* table, size_t tableLen, bool forward, bool* outHasGaps, bool packXY) const {
   if (!table || !tableLen) return;
   const unsigned matrixSize = (unsigned)Segment::maxWidth * Segment::maxHeight;
   int8_t* gapTable = nullptr;
@@ -144,10 +155,12 @@ void WS2812FX::buildPanelGapMap(uint16_t* table, size_t tableLen, bool forward, 
         const unsigned y = (p.vertical ? p.rightStart  : p.bottomStart) ? v - j - 1 : j;
         unsigned x       = (p.vertical ? p.bottomStart : p.rightStart)  ? h - i - 1 : i;
         if (p.serpentine && (j & 1)) x = h - x - 1;
-        const size_t index = (p.yOffset + (p.vertical ? x : y)) * Segment::maxWidth + p.xOffset + (p.vertical ? y : x);
+        const unsigned lx = p.xOffset + (p.vertical ? y : x);
+        const unsigned ly = p.yOffset + (p.vertical ? x : y);
+        const size_t index = ly * Segment::maxWidth + lx;
         if (!gapTable || gapTable[index] > 0) {
           if (forward) { if (index < tableLen) table[index] = (uint16_t)pix; }
-          else         { if (pix   < tableLen) table[pix]   = (uint16_t)index; }
+          else if (pix < tableLen) table[pix] = packXY ? (uint16_t)(lx | (ly << 8)) : (uint16_t)index;
         }
         if (!gapTable || gapTable[index] >= 0) pix++;
       }
@@ -162,46 +175,6 @@ void WS2812FX::buildPanelGapMap(uint16_t* table, size_t tableLen, bool forward, 
 ///////////////////////////////////////////////////////////
 
 #ifndef WLED_DISABLE_2D
-// pixel is clipped if it falls outside clipping range
-// if clipping start > stop the clipping range is inverted
-bool Segment::isPixelXYClipped(int x, int y, uint8_t style) const {
-  if (style != TRANSITION_FADE && isInTransition() && _clipStart != _clipStop) {
-    const bool invertX = _clipStart  > _clipStop;
-    const bool invertY = _clipStartY > _clipStopY;
-    const int  cStartX = invertX ? _clipStop   : _clipStart;
-    const int  cStopX  = invertX ? _clipStart  : _clipStop;
-    const int  cStartY = invertY ? _clipStopY  : _clipStartY;
-    const int  cStopY  = invertY ? _clipStartY : _clipStopY;
-    if (style == TRANSITION_FAIRY_DUST) {
-      const unsigned width = cStopX - cStartX;          // assumes full segment width (faster than virtualWidth())
-      const unsigned len = width * (cStopY - cStartY);  // assumes full segment height (faster than virtualHeight())
-      if (len < 2) return false;
-      const unsigned shuffled = hashInt(x + y * width) % len;
-      const unsigned pos = (shuffled * 0xFFFFU) / len;
-      return spatialProgress() <= pos;
-    }
-    if (style == TRANSITION_CIRCULAR_IN || style == TRANSITION_CIRCULAR_OUT) {
-      const int cx   = (cStopX-cStartX+1) / 2;
-      const int cy   = (cStopY-cStartY+1) / 2;
-      const bool out = (style == TRANSITION_CIRCULAR_OUT);
-      unsigned prog = out ? spatialProgress() : invertProgress(spatialProgress());
-      int radius2    = max(cx, cy) * prog / 0xFFFF;
-      radius2 = 2 * radius2 * radius2;
-      if (radius2 == 0) return out;
-      const int dx = x - cx;
-      const int dy = y - cy;
-      const bool outside = dx * dx + dy * dy > radius2;
-      const bool clip = out ? outside : !outside;
-      return clip;
-    }
-    bool xInside = (x >= cStartX && x < cStopX); if (invertX) xInside = !xInside;
-    bool yInside = (y >= cStartY && y < cStopY); if (invertY) yInside = !yInside;
-    const bool notclipped = style == TRANSITION_OUTSIDE_IN ? xInside || yInside : xInside && yInside;
-    return !notclipped;
-  }
-  return false;
-}
-
 void IRAM_ATTR_YN Segment::setPixelColorXY(int x, int y, uint32_t col) const
 {
   if (!isActive()) return; // not active

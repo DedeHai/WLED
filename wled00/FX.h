@@ -512,9 +512,6 @@ class Segment {
     static uint16_t      _lastPaletteChange;  // last random palette change time (in seconds)
     static uint16_t      _nextPaletteBlend;   // next due time for random palette morph (in millis())
     static bool          _modeBlend;          // mode/effect blending semaphore
-    // clipping rectangle used for blending
-    static uint16_t      _clipStart, _clipStop;
-    static uint8_t       _clipStartY, _clipStopY;
 
     // transition data, holds values during transition (76 bytes/28 bytes)
     struct Transition {
@@ -571,7 +568,6 @@ class Segment {
     void handleTransition();                // handles transition progress and ends transitions when completed
     inline static uint16_t invertProgress(uint16_t prog) { return 0xFFFFU - prog; };
     inline static void modeBlend(bool blend)  { Segment::_modeBlend = blend; }  // for isPreviousMode()
-    inline static void setClippingRect(int startX, int stopX, int startY = 0, int stopY = 1) { _clipStart = startX; _clipStop = stopX; _clipStartY = startY; _clipStopY = stopY; };
     inline static bool isPreviousMode()       { return Segment::_modeBlend; }    // needed for determining CCT/opacity during non-TRANSITION_FADE transition
 
     static void handleRandomPalette();
@@ -713,7 +709,6 @@ class Segment {
     inline void setPixelColor(float i, uint8_t r, uint8_t g, uint8_t b, uint8_t w = 0, bool aa = true) const { setPixelColor(i, RGBW32(r,g,b,w), aa); }
     inline void setPixelColor(float i, CRGB c, bool aa = true) const                                         { setPixelColor(i, RGBW32(c.r,c.g,c.b,0), aa); }
     #endif
-    [[gnu::hot]] bool isPixelClipped(int i, uint8_t style) const;
     [[gnu::hot]] uint32_t getPixelColor(int i) const;
     // 1D support functions (some implement 2D as well)
     void blur(uint8_t, bool smear = false) const;
@@ -760,7 +755,6 @@ class Segment {
     inline void setPixelColorXY(float x, float y, byte r, byte g, byte b, byte w = 0, bool aa = true) const { setPixelColorXY(x, y, RGBW32(r,g,b,w), aa); }
     inline void setPixelColorXY(float x, float y, CRGB c, bool aa = true) const                             { setPixelColorXY(x, y, RGBW32(c.r,c.g,c.b,0), aa); }
     #endif
-    [[gnu::hot]] bool isPixelXYClipped(int x, int y, uint8_t style) const;
     [[gnu::hot]] uint32_t getPixelColorXY(int x, int y) const;
     // 2D support functions
     inline void blendPixelColorXY(uint16_t x, uint16_t y, uint32_t color, uint8_t blend) const { setPixelColorXY(x, y, color_blend(getPixelColorXY(x,y), color, blend)); }
@@ -797,7 +791,6 @@ class Segment {
     inline void setPixelColorXY(float x, float y, byte r, byte g, byte b, byte w = 0, bool aa = true) { setPixelColor(x, RGBW32(r,g,b,w), aa); }
     inline void setPixelColorXY(float x, float y, CRGB c, bool aa = true) const     { setPixelColor(x, RGBW32(c.r,c.g,c.b,0), aa); }
     #endif
-    inline bool isPixelXYClipped(int x, int y, uint8_t style)                     { return isPixelClipped(x, style); }
     inline uint32_t getPixelColorXY(int x, int y)                                 { return getPixelColor(x); }
     inline void blendPixelColorXY(uint16_t x, uint16_t y, uint32_t c, uint8_t blend) { blendPixelColor(x, c, blend); }
     inline void blendPixelColorXY(uint16_t x, uint16_t y, CRGB c, uint8_t blend)  { blendPixelColor(x, RGBW32(c.r,c.g,c.b,0), blend); }
@@ -850,7 +843,7 @@ class WS2812FX {
       cctFromRgb(false),
       _currentSegment(nullptr),
       // true private variables
-#ifndef WLED_DISABLE_GLOBAL_PIXELBUFFER
+#ifndef WLED_DISABLE_PHYSMAP
       _physOwner(nullptr),
       _physIdx(nullptr),
       _physMapHash(0),
@@ -881,6 +874,8 @@ class WS2812FX {
       _logicalLength(0),
       _hasPanelGaps(false),
       _hasCustomFileMap(false),
+      _invMapPackedXY(false),
+      _realtimeMapFailed(false),
       customMappingSize(0),
       customMappingTable(nullptr),
       _lastShow(0),
@@ -895,11 +890,11 @@ class WS2812FX {
     ~WS2812FX() {
       d_free(_stateBuf);
       d_free(_planBuf);
-#ifndef WLED_DISABLE_GLOBAL_PIXELBUFFER
+#ifndef WLED_DISABLE_PHYSMAP
       p_free(_physOwner);
       p_free(_physIdx);
 #endif
-      d_free(_invMappingTable);
+      p_free(_invMappingTable);
       d_free(customMappingTable);
       _mode.clear();
       _modeData.clear();
@@ -998,8 +993,8 @@ class WS2812FX {
     };
 
     unsigned long now, timebase;
-    uint32_t getPixelColor(unsigned n) const;      // returns color of logical pixel n
-    uint32_t getPixelColorNoMap(unsigned n) const; // returns color of physical pixel n
+    uint32_t getPixelColor(unsigned n) const;      // returns color of logical pixel n (black if mapped out)
+    uint32_t getPixelColorNoMap(unsigned n) const; // returns color of logical pixel n (ignores mapping table)
     inline uint32_t getLastShow() const             { return _lastShow; }                 // returns millis() timestamp of last strip.show() call
 
     const char *getModeData(unsigned id = 0) const  { return (id && id < _modeCount) ? _modeData[id] : PSTR("Solid"); }
@@ -1073,7 +1068,6 @@ class WS2812FX {
       uint8_t  opacity, opacityOld;
       uint8_t  cct;
       uint8_t  blendMode;
-      uint8_t  map1D2D;
       uint8_t  style;
       uint8_t  grouping, groupLen;
       uint16_t is2DSeg         : 1;
@@ -1092,27 +1086,23 @@ class WS2812FX {
       inline uint16_t length() const { return (uint16_t)(stop - start) * (stopY - startY); }
     };
 
-    static bool resolveRawVirtualCoord(bool is2DSeg, uint16_t start, uint16_t stop, uint8_t startY, uint8_t stopY,
-                                       uint16_t width, uint8_t height, uint16_t length, uint16_t offset,
-                                       uint16_t nCols, uint8_t nRows, uint8_t grouping, uint8_t groupLen,
-                                       bool isSimple, bool transpose, bool mirror, bool mirror_y, bool reverse, bool reverse_y,
-                                       uint16_t logIdx, uint16_t x, uint16_t y, bool is2DCoord, uint16_t &outC, uint16_t &outR);
-    static inline bool resolveSegmentVirtualCoord(const SegRenderState &s, uint16_t logIdx, uint16_t x, uint16_t y, bool is2DCoord, uint16_t &outC, uint16_t &outR);
+    static bool resolveSegmentVirtualCoord(const SegRenderState &s, uint16_t logIdx, uint16_t x, uint16_t y, bool is2DCoord, uint16_t &outC, uint16_t &outR);
+    bool panelPhysToXY(uint16_t phys, uint16_t &outX, uint16_t &outY) const;
     uint16_t panelPhysToLogical(uint16_t phys) const;
     uint16_t panelLogicalToPhys(uint16_t logIdx) const;
     bool loadInvMapFromFile(unsigned n);
     bool loadForwardMapFromFile(unsigned n);
 #ifndef WLED_DISABLE_2D
-    void buildPanelGapMap(uint16_t* table, size_t tableLen, bool forward, bool* outHasGaps = nullptr) const;
+    void buildPanelGapMap(uint16_t* table, size_t tableLen, bool forward, bool* outHasGaps = nullptr, bool packXY = false) const;
 #endif
-    void buildFrameStates(SegRenderState* states, uint8_t capacity, const uint32_t** segPixels, uint8_t* segOpacity, uint8_t* segCCT, uint8_t &numActive, bool &uniformCCT, uint8_t &uniformCCTVal) const;
+    void buildFrameStates(SegRenderState* states, uint8_t capacity, const uint32_t** segPixels, uint8_t* segOpacity, uint8_t* segCCT, uint8_t &numActive, bool &uniformCCT, uint8_t &uniformCCTVal, bool &allOpaque) const;
     uint8_t countActiveSegments() const;
     bool ensureRenderBuffers(uint8_t numSegments) const;
     bool ensureCachedStates() const;
     bool buildSegPlans(const SegRenderState* states, uint8_t numActive, SegPlan* plans, uint8_t &numPlans) const;
     uint32_t composeLogicalPixel(uint32_t logOrXY, bool is2DXY, const SegRenderState* states, uint8_t numActive, uint8_t &outCCT) const;
     static uint32_t composeSlowCallback(const void* fxPtr, uint32_t logOrXY, bool is2DXY, uint8_t &outCCT);
-#ifndef WLED_DISABLE_GLOBAL_PIXELBUFFER
+#ifndef WLED_DISABLE_PHYSMAP
     void rebuildPhysMap();
     void ensurePhysMapValid();
     uint8_t  *_physOwner;
@@ -1156,6 +1146,8 @@ class WS2812FX {
     uint16_t  _logicalLength;
     bool      _hasPanelGaps;
     bool      _hasCustomFileMap;
+    bool      _invMapPackedXY;
+    bool      _realtimeMapFailed;
     uint16_t  customMappingSize;
     uint16_t* customMappingTable;
     const SegRenderState* _frameStates = nullptr;

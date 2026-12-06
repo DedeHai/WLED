@@ -359,7 +359,7 @@ public:
   void setEncBri(uint16_t b) { _encBri = b; }
   inline uint8_t getBusBri() const { return _busBri; }
   virtual bool usesRawPixelBuffer() const { return true; }
-  uint8_t* getPixelData() { return _pixelData; }
+  uint8_t* getPixelData() const { return _pixelData; }
   const ColorEncoder& getEncoder() const { return _encoder; }
   // Set APA102 5-bit per-pixel hardware brightness step (0–31), default implementation is a no-op; overridden by SpiBus for TYPE_APA102
   // coarse control via hardware step, fine via color_fade() - is set globally, same value is used for all pixels
