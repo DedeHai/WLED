@@ -69,13 +69,14 @@ uint8_t ColorOrderMap::getPixelColorOrder(uint16_t pix, uint8_t defaultColorOrde
 }
 
 
-void Bus::calculateCCT(uint32_t c, uint8_t &ww, uint8_t &cw) {
+// Computes the warm/cold white split using the supplied CCT Value
+CctPixel Bus::calculateCCT(uint32_t c, int16_t cctValue) {
   unsigned cct = 0; //0 - full warm white, 255 - full cold white
   unsigned w = W(c);
 
-  if (_cct > -1) {                                    // using RGB?
-    if (_cct >= 1900)    cct = (_cct - 1900) >> 5;    // convert K in relative format
-    else if (_cct < 256) cct = _cct;                  // already relative
+  if (cctValue > -1) {                                       // using RGB?
+    if (cctValue >= 1900)    cct = (cctValue - 1900) >> 5;   // convert K in relative format
+    else if (cctValue < 256) cct = cctValue;                 // already relative
   } else {
     cct = (approximateKelvinFromRGB(c) - 1900) >> 5;  // convert K (from RGB value) to relative format
   }
@@ -93,15 +94,18 @@ void Bus::calculateCCT(uint32_t c, uint8_t &ww, uint8_t &cw) {
     ww_val = _cctBlend ? ((int32_t)(255 - cct) * 255) / (255 - _cctBlend) : 255 - cct; // additive blending
     cw_val = _cctBlend ? ((int32_t) cct      * 255) / (255 - _cctBlend) : cct;
   }
-  ww = (uint8_t)(ww_val < 0 ? 0 : ww_val > 255 ? 255 : ww_val);
-  cw = (uint8_t)(cw_val < 0 ? 0 : cw_val > 255 ? 255 : cw_val);
+  CctPixel cctResult{};
+  cctResult.ww = (uint8_t)(ww_val < 0 ? 0 : ww_val > 255 ? 255 : ww_val);
+  cctResult.cw = (uint8_t)(cw_val < 0 ? 0 : cw_val > 255 ? 255 : cw_val);
 
-  ww = (w * ww) / 255; //brightness scaling
-  cw = (w * cw) / 255;
+  cctResult.ww = (w * cctResult.ww) / 255; //brightness scaling
+  cctResult.cw = (w * cctResult.cw) / 255;
+  return cctResult;
 }
 
 // calculates white channel and CCT values based on given settings
-uint32_t Bus::autoWhiteCalc(uint32_t c, uint8_t &ww, uint8_t &cw) const {
+uint32_t Bus::autoWhiteCalc(uint32_t c, CctPixel &cctResult, int16_t cctValue) const {
+  cctResult = CctPixel{};
   unsigned aWM = _autoWhiteMode;
   if (_gAWM < AW_GLOBAL_DISABLED) aWM = _gAWM;
   CRGBW cIn = c; // save original color for CCT calculation
@@ -122,7 +126,7 @@ uint32_t Bus::autoWhiteCalc(uint32_t c, uint8_t &ww, uint8_t &cw) const {
   }
   if (_hasCCT) {
     cIn.w = w; // need original rgb values in case CCT is derived from RGB
-    calculateCCT(cIn, ww, cw);
+    cctResult = calculateCCT(cIn, cctValue);
   }
   return c;
 }
@@ -272,7 +276,7 @@ void BusDigital::setBrightness16(uint16_t b) {
     _busPtr->setApa102HwBri(hwStep + 1); // 0 is off so use 1..31
     _busPtr->setBusBri(residualBri);     // used by color_fade() in setPixelColor()
   } else if (is16bit()) {
-    // 16-bit LED types (SM16825, UCS8903, UCS8904): color_fade() is a no-op (_busBri=255);
+    // 16-bit LED types (SM16825, UCS8903/04/7604): color_fade() is a no-op (_busBri=255);
     // encoder applies full 16-bit precision via channel*_encBri.
     _busPtr->setBusBri(255);
     _busPtr->setEncBri(b);
@@ -296,8 +300,9 @@ void BusDigital::estimateCurrent() {
     const uint8_t busBri = _busPtr->getBusBri();
     if (busBri > 0) colorSum = ((uint64_t)colorSum * _bri16) / ((uint32_t)busBri << 8);
   }
-  // colorSum has all the values of color channels summed, max would be getLength()*(3*255 + (255 if hasWhite()): convert to milliAmps
-  uint32_t clrUnitsPerChannel = hasWhite() ? 4*255 : 3*255;
+  // colorSum has the physical output channels summed (see setPixelColor()): normalize to their full-scale current
+  // WWA drives 3 channels (CW, WW, WW), other CCT types RGB + WW + CW
+  uint32_t clrUnitsPerChannel = _type == TYPE_WS2812_WWA ? 3*255 : hasCCT() ? 5*255 : hasWhite() ? 4*255 : 3*255;
   _milliAmpsTotal = ((uint64_t)colorSum * actualMilliampsPerLed) / clrUnitsPerChannel + getLength(); // add 1mA standby current per LED
 }
 
@@ -362,7 +367,7 @@ static inline const uint8_t* getBriGammaLut(uint16_t scale, const uint8_t* gt, u
   static bool     cachedGamma = false;
   static uint8_t  cachedGen   = 0;
   const bool useGamma = (gt != nullptr);
-  const uint8_t gen = NeoGammaWLEDMethod::gammaGeneration();
+  const uint8_t gen = WLEDGamma::gammaGeneration();
   if (cachedScale == scale && cachedGamma == useGamma && (!useGamma || cachedGen == gen)) {
     return briGammaT;
   }
@@ -431,7 +436,7 @@ void BusDigital::updateFromBuffer(const PullPixelContext &ctx) {
   const bool reversed = _reversed;
   const uint8_t busBri = gamma8inv(_busPtr->getBusBri());
   const uint16_t briScale = (uint16_t)busBri + 1; // 1..256 (uint16_t avoids uint8 overflow at busBri == 255)
-  const uint8_t* const gt = applyGamma ? NeoGammaWLEDMethod::gammaTable() : nullptr;
+  const uint8_t* const gt = applyGamma ? WLEDGamma::gammaTable() : nullptr;
   const WLEDpixelBus::ColorEncoder& enc = _busPtr->getEncoder();
   const uint8_t pixelFormat = enc.getPixelFormat();
   uint8_t* const pixelData = _busPtr->getPixelData();
@@ -695,11 +700,15 @@ void BusDigital::updateFromBuffer(const PullPixelContext &ctx) {
         if (gt) c = RGBW32(gt[R(c)], gt[G(c)], gt[B(c)], gt[W(c)]);
       }
       if (Bus::_cct >= 1900) c = colorBalanceFromKelvin(Bus::_cct, c);
-      if (busHasWhite) c = autoWhiteCalc(c, cct.ww, cct.cw);
+      if (busHasWhite) c = autoWhiteCalc(c, cct, Bus::_cct);
       if (useABL) {
         const uint8_t r = R(c), g = G(c), b = B(c);
-        if (!wackyWS2815) colorSum += (uint32_t)r + g + b + W(c);
-        else              colorSum += ((r > g) ? ((r > b) ? r : b) : ((g > b) ? g : b));
+        if (!wackyWS2815) {
+          if (_type == TYPE_WS2812_WWA) colorSum += cct.cw + 2 * cct.ww;
+          else colorSum += (uint32_t)r + g + b + (hasCCT() ? cct.ww + cct.cw : W(c));
+        } else {
+          colorSum += ((r > g) ? ((r > b) ? r : b) : ((g > b) ? g : b));
+        }
       }
     }
 
@@ -731,21 +740,24 @@ void BusDigital::setPixelColor(unsigned pix, uint32_t c) {
   if (_reversed) pix = _len - pix -1;
   pix += _skip;
   CctPixel cct{};
-  const uint8_t busBri = gamma8inv(_busPtr->getBusBri()); // gamma-invert brightness so dimming is linear after gamma correction
+  const uint8_t busBri = gamma8inv(_busPtr->getBusBri()); // gamma-invert brightness so dimming is linear after gamma correction (gammaCorrectBri if used is applied in setBrightness())
   if (c > 0 && busBri > 0) {
     uint8_t bri = busBri;
     c = color_fade(c, bri, false); // apply software brightness scaling (no op for 16bit types, residual scale if HW current scaling is used)
     c = gamma32(c); // apply gamma correction if (currently) used
     if (Bus::_cct >= 1900) c = colorBalanceFromKelvin(Bus::_cct, c); //color correction from CCT
     if (hasWhite()) {
-      c = autoWhiteCalc(c, cct.ww, cct.cw);
+      c = autoWhiteCalc(c, cct, Bus::_cct);
     }
     if (BusManager::_useABL) {
       // Accumulate brightness-scaled channel values for current estimation.
       // For 16-bit types c is unscaled (bri=255 above); ABL slightly over-estimates at low brightness.
       uint8_t r = R(c), g = G(c), b = B(c);
       if (_milliAmpsPerLed < 255) { // normal ABL
-        _colorSum += r + g + b + W(c);
+        // CCT LEDs drive warm and cold white separately (both can be on), not the combined W;
+        // WWA has no RGB and drives WW on two of its three channels (see resolveChannelLayout())
+        if (_type == TYPE_WS2812_WWA) _colorSum += cct.cw + 2 * cct.ww;
+        else _colorSum += r + g + b + (hasCCT() ? cct.ww + cct.cw : W(c));
       } else { // wacky WS2815 power model, ignore white channel, use max of RGB (issue #549)
         _colorSum += ((r > g) ? ((r > b) ? r : b) : ((g > b) ? g : b));
       }
@@ -789,7 +801,7 @@ size_t BusDigital::getPins(uint8_t* pinArray) const {
 }
 
 size_t BusDigital::getBusSize() const {
-  return sizeof(BusDigital) + (isOk() && _busPtr ? _busPtr->getEncodeBufferSize() : 0);  // does not include common I2S DMA buffer
+  return sizeof(BusDigital) + (isOk() && _busPtr ? _busPtr->getEncodeBufferSize() + _busPtr->getFramingDataSize() : 0);  // does not include common I2S DMA buffer
 }
 
 uint32_t BusDigital::restoreColorLossy(uint32_t c, uint8_t restoreBri) const {
@@ -821,6 +833,7 @@ std::vector<LEDType> BusDigital::getLEDTypes() {
     {TYPE_TM1914,        "D",  PSTR("TM1914 RGB")},
     {TYPE_SK6812_RGBW,   "D",  PSTR("SK6812/WS2814 RGBW")},
     {TYPE_UCS8904,       "D",  PSTR("UCS8904 RGBW")},
+    {TYPE_UCS7604,       "D",  PSTR("UCS7604 RGBW")},
     {TYPE_TM1814,        "D",  PSTR("TM1814 RGBW")},
     {TYPE_TM1815,        "D",  PSTR("TM1815 RGBW")},
     {TYPE_FW1906,        "D",  PSTR("FW1906/WS2811 RGBCCT")},
@@ -964,7 +977,7 @@ BusPwm::BusPwm(const BusConfig &bc)
 void BusPwm::setPixelColor(unsigned pix, uint32_t c) {
   if (pix != 0 || !_valid) return; //only react to first pixel
   _color = c;
-  _cct = Bus::getCCT();
+  _PWMcct = Bus::_cct; // store CCT value we got from the segment, used in show()
 }
 
 //does no index check
@@ -1002,14 +1015,13 @@ void BusPwm::show() {
   unsigned duty[numPins]; // duty cycle at channel resolution
   unsigned totalDuty = 0; // sum of all channel duties
 
-  const int16_t oldCCT = Bus::getCCT();
-  Bus::setCCT(_cct);
+  const int16_t PWMcct = _PWMcct;
   uint32_t c = _color;
-  if (Bus::_cct >= 1900 && (_type == TYPE_ANALOG_3CH || _type == TYPE_ANALOG_4CH)) {
-    c = colorBalanceFromKelvin(Bus::_cct, c); //color correction from CCT
+  if (PWMcct >= 1900 && (_type == TYPE_ANALOG_3CH || _type == TYPE_ANALOG_4CH)) {
+    c = colorBalanceFromKelvin(PWMcct, c); //color correction from CCT
   }
-  uint8_t cctWW = 0, cctCW = 0;
-  if (_type != TYPE_ANALOG_3CH) c = autoWhiteCalc(c, cctWW, cctCW); // TODO: if we do autoWhite before gamma the outcome may be color skewed. Needs investigation.
+  CctPixel cct{};
+  if (_type != TYPE_ANALOG_3CH) c = autoWhiteCalc(c, cct, PWMcct); // TODO: if we do autoWhite before gamma the outcome may be color skewed. Needs investigation.
   uint8_t r = R(c), g = G(c), b = B(c), w = W(c);
 
   auto calcChannelDuty = [&](uint8_t val) -> float {
@@ -1024,24 +1036,24 @@ void BusPwm::show() {
     case TYPE_ANALOG_2CH:
       if (cctICused) {
         duty[0] = (unsigned)calcChannelDuty(w);
-        uint8_t cctVal = (Bus::_cct < 0 || Bus::_cct > 255) ? 127 : Bus::_cct;
+        uint8_t cctVal = (PWMcct < 0 || PWMcct > 255) ? 127 : PWMcct;
         duty[1] = (unsigned)((cctVal * pwmBri) / 255);
       } else {
         // Apply gamma to white intensity before splitting WW/CW so CCT slider does not dim midpoint
         float wDuty = calcChannelDuty(w);
-        duty[0] = w ? (unsigned)(wDuty * cctWW / w) : 0;
-        duty[1] = w ? (unsigned)(wDuty * cctCW / w) : 0;
+        duty[0] = w ? (unsigned)(wDuty * cct.ww / w) : 0;
+        duty[1] = w ? (unsigned)(wDuty * cct.cw / w) : 0;
       }
       break;
     case TYPE_ANALOG_5CH:
       if (cctICused) {
         duty[3] = (unsigned)calcChannelDuty(w);
-        uint8_t cctVal = (Bus::_cct < 0 || Bus::_cct > 255) ? 127 : Bus::_cct;
+        uint8_t cctVal = (PWMcct < 0 || PWMcct > 255) ? 127 : PWMcct;
         duty[4] = (unsigned)((cctVal * pwmBri) / 255);
       } else {
         float wDuty = calcChannelDuty(w);
-        duty[3] = w ? (unsigned)(wDuty * cctWW / w) : 0;
-        duty[4] = w ? (unsigned)(wDuty * cctCW / w) : 0;
+        duty[3] = w ? (unsigned)(wDuty * cct.ww / w) : 0;
+        duty[4] = w ? (unsigned)(wDuty * cct.cw / w) : 0;
       }
       duty[0] = (unsigned)calcChannelDuty(r);
       duty[1] = (unsigned)calcChannelDuty(g);
@@ -1056,7 +1068,6 @@ void BusPwm::show() {
       duty[2] = (unsigned)calcChannelDuty(b);
       break;
   }
-  Bus::setCCT(oldCCT);
 
   for (unsigned i = 0; i < numPins; i++) {
     totalDuty += duty[i];
@@ -1276,9 +1287,9 @@ BusNetwork::BusNetwork(const BusConfig &bc)
 
 void BusNetwork::setPixelColor(unsigned pix, uint32_t c) {
   if (!_valid || pix >= _len) return;
-  uint8_t ww, cw; // dummy, unused
+  CctPixel cct{}; // dummy, unused
   // note: gamma correction is done by the receiver
-  if (_hasWhite) c = autoWhiteCalc(c, ww, cw);
+  if (_hasWhite) c = autoWhiteCalc(c, cct, Bus::_cct);
   if (Bus::_cct >= 1900) c = colorBalanceFromKelvin(Bus::_cct, c); //color correction from CCT
   unsigned offset = pix * _UDPchannels;
   _data[offset]   = R(c);
@@ -1703,7 +1714,7 @@ void BusHub75Matrix::clearPixels() {
 void BusHub75Matrix::updateFromBuffer(const PullPixelContext &ctx) {
   if (!_valid || !_panelWidth) return;
   if (ctx.numActive == 0) { clearPixels(); return; }
-  const uint8_t* const gt = applyGamma ? NeoGammaWLEDMethod::gammaTable() : nullptr;
+  const uint8_t* const gt = applyGamma ? WLEDGamma::gammaTable() : nullptr;
   const uint16_t len = _len;
   const uint16_t start = _start;
 #ifndef WLED_DISABLE_PHYSMAP
@@ -2013,8 +2024,7 @@ int BusManager::add(const BusConfig &bc, bool placeholder) {
 }
 
 // credit @willmmiles
-static String LEDTypesToJson(const std::vector<LEDType>& types) {
-  String json;
+static void LEDTypesToJson(Print& dest, const std::vector<LEDType>& types, bool& first) {
   for (const auto &type : types) {
     // capabilities follows similar pattern as JSON API
     int capabilities = Bus::hasRGB(type.id) | Bus::hasWhite(type.id)<<1 | Bus::hasCCT(type.id)<<2 | Bus::is16bit(type.id)<<4 | Bus::mustRefresh(type.id)<<5;
@@ -2025,33 +2035,33 @@ static String LEDTypesToJson(const std::vector<LEDType>& types) {
               (unsigned)timing.t0h_ns, (unsigned)timing.t0l_ns,
               (unsigned)timing.t1h_ns, (unsigned)timing.t1l_ns,
               (unsigned)timing.reset_us);
-    json += str;
+    if (!first) dest.print(',');
+    dest.print(str);
+    first = false;
     if (Bus::isDigital(type.id) && !Bus::is2Pin(type.id)) {
       BusChannelLayout layout;
       resolveChannelLayout(layout, type.id, COL_ORDER_GRB);
-      json += F(",cm:\"");
-      for (uint8_t i = 0; i < layout.numChannels; i++) json += char('0' + layout.channelMap[i]);
-      json += layout.invertOutput ? F("\",io:1") : F("\",io:0");
+      dest.print(F(",cm:\""));
+      for (uint8_t i = 0; i < layout.numChannels; i++) dest.print(char('0' + layout.channelMap[i]));
+      dest.print(layout.invertOutput ? F("\",io:1") : F("\",io:0"));
     }
-    json += F("},");
+    dest.print('}');
   }
-  return json;
 }
 
 // credit @willmmiles & @netmindz https://github.com/wled/WLED/pull/4056
-String BusManager::getLEDTypesJSONString() {
-  String json = "[";
-  json += LEDTypesToJson(BusDigital::getLEDTypes());
-  json += LEDTypesToJson(BusOnOff::getLEDTypes());
-  json += LEDTypesToJson(BusPwm::getLEDTypes());
-  json += LEDTypesToJson(BusNetwork::getLEDTypes());
-  //json += LEDTypesToJson(BusVirtual::getLEDTypes());
+void BusManager::printLEDTypesJSON(Print& dest) {
+  dest.print('[');
+  bool first = true; // is set false in first LEDTypesToJson call, passed by reference
+  LEDTypesToJson(dest, BusDigital::getLEDTypes(), first);
+  LEDTypesToJson(dest, BusOnOff::getLEDTypes(), first);
+  LEDTypesToJson(dest, BusPwm::getLEDTypes(), first);
+  LEDTypesToJson(dest, BusNetwork::getLEDTypes(), first);
+  // LEDTypesToJson(dest, BusVirtual::getLEDTypes(), first);
   #ifdef WLED_ENABLE_HUB75MATRIX
-  json += LEDTypesToJson(BusHub75Matrix::getLEDTypes());
+  LEDTypesToJson(dest, BusHub75Matrix::getLEDTypes(), first);
   #endif
-
-  json.setCharAt(json.length()-1, ']'); // replace last comma with bracket
-  return json;
+  dest.print(']');
 }
 
 bool BusManager::allocateHardware(uint8_t busType, const uint8_t* pins, uint8_t& driverType) {
@@ -2158,7 +2168,7 @@ void BusManager::updateGammaUse(bool forceTableUpdate) {
   const bool changed = useGamma != applyGamma;
   applyGamma = useGamma;
   if (changed || forceTableUpdate) {
-    NeoGammaWLEDMethod::calcGammaTable(useGamma ? gammaCorrectVal : 1.0f);
+    WLEDGamma::calcGammaTable(useGamma ? gammaCorrectVal : 1.0f);
     BusManager::setBrightness16(scaledBri16(strip.getBrightness16())); // refresh all buses brightness (can be affected by gamma value)
   }
 }
