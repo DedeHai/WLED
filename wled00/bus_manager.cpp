@@ -359,7 +359,7 @@ static inline uint8_t div255(uint16_t v) { return (uint8_t)((v + 1u + (v >> 8)) 
 
 // Shared 256-byte LUT combining 8-bit brightness scaling ((v * scale) >> 8) and gamma.
 // Guarded off on ESP8266 and ESP32-S2 to preserve DRAM; returns gammaT at full scale or nullptr for fallback/identity.
-static inline const uint8_t* getBriGammaLut(uint16_t scale, const uint8_t* gt, uint16_t busLen) {
+static const uint8_t* getBriGammaLut(uint16_t scale, const uint8_t* gt, uint16_t busLen) {
   if (scale >= 256) return gt;
 #if !defined(ESP8266) && !defined(CONFIG_IDF_TARGET_ESP32S2)
   static uint8_t  briGammaT[256];
@@ -371,7 +371,7 @@ static inline const uint8_t* getBriGammaLut(uint16_t scale, const uint8_t* gt, u
   if (cachedScale == scale && cachedGamma == useGamma && (!useGamma || cachedGen == gen)) {
     return briGammaT;
   }
-  if (busLen < 64) return nullptr; // avoid filling 256 entries for tiny buses
+  if (busLen < 64) return nullptr; // avoid filling 256 entries for small buses
   if (useGamma) {
     for (unsigned i = 0; i < 256; ++i) briGammaT[i] = gt[(i * scale) >> 8];
   } else {
@@ -404,6 +404,50 @@ static inline const uint8_t* getBriGammaLut(uint16_t scale, const uint8_t* gt, u
     }
   }
   return accum;
+}
+
+uint32_t PullPixelContext::pullPixel(uint16_t globalPix, uint8_t &outCCT) const {
+#ifndef WLED_DISABLE_PHYSMAP
+  if (globalPix < physMapLen) {
+    const uint8_t owner = physOwner[globalPix];
+    if (owner < PHYS_SEG_BLACK) {
+      uint32_t c = segPixels[owner][physIdx[globalPix]];
+      if (!allOpaque) {
+        const uint8_t op = segOpacity[owner];
+        if (op == 0) c = 0;
+        else if (op < 255) c = fast_color_scale(c, (uint8_t)(op + 1));
+      }
+      outCCT = segCCT[owner];
+      return c;
+    }
+    if (owner > PHYS_SEG_BLACK) {
+      // PHYS_SEG_COMPOSE + 0 = 1D, PHYS_SEG_COMPOSE + 1 = 2D
+      const bool is2D = (owner > PHYS_SEG_COMPOSE);
+      const uint16_t idx = physIdx[globalPix];
+      if (useAffine) {
+        const uint16_t ax = is2D ? (uint16_t)(idx & 0xFFu) : idx;
+        const uint16_t ay = is2D ? (uint16_t)(idx >> 8) : 0;
+        return composeAffine(ax, ay, outCCT);
+      }
+      return composeSlow(fxPtr, idx, is2D, outCCT);
+    }
+  }
+  return 0;
+#else
+  const uint16_t entry = invMap ? (globalPix < invMapLen ? invMap[globalPix] : 0xFFFFu) : globalPix;
+  if (entry == 0xFFFFu) return 0;
+  if (invMapPackedXY) {
+    if (useAffine) return composeAffine(entry & 0xFFu, entry >> 8, outCCT);
+    return composeSlow(fxPtr, entry, true, outCCT);
+  }
+  if (useAffine) {
+    const bool is2D = (matrixSize && entry < matrixSize);
+    const uint16_t ax = is2D ? (uint16_t)(entry % matrixW) : entry;
+    const uint16_t ay = is2D ? (uint16_t)(entry / matrixW) : 0;
+    return composeAffine(ax, ay, outCCT);
+  }
+  return composeSlow(fxPtr, entry, false, outCCT);
+#endif
 }
 
 //If LEDs are skipped, it is possible to use the first as a status LED.
@@ -477,6 +521,24 @@ void BusDigital::updateFromBuffer(const PullPixelContext &ctx) {
       const uint8_t kR = kRGB[0], kG = kRGB[1], kB = kRGB[2];
       uint32_t colorSum = 0;
 
+      // Apply brightness/gamma LUT, optional Kelvin WB, and ABL accumulation for one non-black RGB pixel.
+      auto encodeRgb3 = [&](uint32_t c, const uint8_t* lut, uint16_t scale, uint8_t &r, uint8_t &g, uint8_t &b) __attribute__((always_inline)) {
+        if (lut) {
+          r = lut[R(c)]; g = lut[G(c)]; b = lut[B(c)];
+        } else {
+          if (scale < 256) c = fast_color_scale(c, (uint8_t)scale);
+          r = R(c); g = G(c); b = B(c);
+          if (gt) { r = gt[r]; g = gt[g]; b = gt[b]; }
+        }
+        if (doKelvin) {
+          r = div255((uint16_t)kR * r); g = div255((uint16_t)kG * g); b = div255((uint16_t)kB * b);
+        }
+        if (doABL) {
+          if (!wackyWS2815) colorSum += (uint32_t)r + g + b;
+          else              colorSum += ((r > g) ? ((r > b) ? r : b) : ((g > b) ? g : b));
+        }
+      };
+
       // Fast path 1: single 1D affine segment with normal blend (raw buffer or ESP8266 DMA)
       if (singleLinear1D) {
         const SegPlan &pl = ctx.plans[0];
@@ -508,23 +570,10 @@ void BusDigital::updateFromBuffer(const PullPixelContext &ctx) {
           const int step = reversed ? -3 : 3;
           uint8_t* __restrict__ out = pixelData + (size_t)(reversed ? (skip + len - 1 - p0) : (skip + p0)) * 3;
           for (uint16_t p = 0; p < activeLen; ++p, out += step, src += srcStep) {
-            uint32_t c = *src;
+            const uint32_t c = *src;
             if ((c & 0x00FFFFFFu) == 0) { out[0] = 0; out[1] = 0; out[2] = 0; continue; }
             uint8_t r, g, b;
-            if (lut) {
-              r = lut[R(c)]; g = lut[G(c)]; b = lut[B(c)];
-            } else {
-              if (effScale < 256) c = fast_color_scale(c, (uint8_t)effScale);
-              r = R(c); g = G(c); b = B(c);
-              if (gt) { r = gt[r]; g = gt[g]; b = gt[b]; }
-            }
-            if (doKelvin) {
-              r = div255((uint16_t)kR * r); g = div255((uint16_t)kG * g); b = div255((uint16_t)kB * b);
-            }
-            if (doABL) {
-              if (!wackyWS2815) colorSum += (uint32_t)r + g + b;
-              else              colorSum += ((r > g) ? ((r > b) ? r : b) : ((g > b) ? g : b));
-            }
+            encodeRgb3(c, lut, effScale, r, g, b);
             out[idxR] = r; out[idxG] = g; out[idxB] = b;
           }
         }
@@ -535,23 +584,10 @@ void BusDigital::updateFromBuffer(const PullPixelContext &ctx) {
           uint16_t p = 0;
           for (; p < p0; ++p, busPix += busStep) _busPtr->setPixelColor(busPix, 0, 0);
           for (; p < p1; ++p, busPix += busStep, src += srcStep) {
-            uint32_t c = *src;
+            const uint32_t c = *src;
             if ((c & 0x00FFFFFFu) == 0) { _busPtr->setPixelColor(busPix, 0, 0); continue; }
             uint8_t r, g, b;
-            if (lut) {
-              r = lut[R(c)]; g = lut[G(c)]; b = lut[B(c)];
-            } else {
-              if (effScale < 256) c = fast_color_scale(c, (uint8_t)effScale);
-              r = R(c); g = G(c); b = B(c);
-              if (gt) { r = gt[r]; g = gt[g]; b = gt[b]; }
-            }
-            if (doKelvin) {
-              r = div255((uint16_t)kR * r); g = div255((uint16_t)kG * g); b = div255((uint16_t)kB * b);
-            }
-            if (doABL) {
-              if (!wackyWS2815) colorSum += (uint32_t)r + g + b;
-              else              colorSum += ((r > g) ? ((r > b) ? r : b) : ((g > b) ? g : b));
-            }
+            encodeRgb3(c, lut, effScale, r, g, b);
             _busPtr->setPixelColor(busPix, RGBW32(r, g, b, 0), 0);
           }
           for (; p < len; ++p, busPix += busStep) _busPtr->setPixelColor(busPix, 0, 0);
@@ -600,20 +636,7 @@ void BusDigital::updateFromBuffer(const PullPixelContext &ctx) {
         }
         if ((c & 0x00FFFFFFu) == 0) { out[0] = 0; out[1] = 0; out[2] = 0; continue; }
         uint8_t r, g, b;
-        if (lut) {
-          r = lut[R(c)]; g = lut[G(c)]; b = lut[B(c)];
-        } else {
-          if (briScale < 256) c = fast_color_scale(c, (uint8_t)briScale);
-          r = R(c); g = G(c); b = B(c);
-          if (gt) { r = gt[r]; g = gt[g]; b = gt[b]; }
-        }
-        if (doKelvin) {
-          r = div255((uint16_t)kR * r); g = div255((uint16_t)kG * g); b = div255((uint16_t)kB * b);
-        }
-        if (doABL) {
-          if (!wackyWS2815) colorSum += (uint32_t)r + g + b;
-          else              colorSum += ((r > g) ? ((r > b) ? r : b) : ((g > b) ? g : b));
-        }
+        encodeRgb3(c, lut, briScale, r, g, b);
         out[idxR] = r; out[idxG] = g; out[idxB] = b;
       }
 #else
@@ -641,20 +664,7 @@ void BusDigital::updateFromBuffer(const PullPixelContext &ctx) {
         }
         if ((c & 0x00FFFFFFu) == 0) { out[0] = 0; out[1] = 0; out[2] = 0; continue; }
         uint8_t r, g, b;
-        if (lut) {
-          r = lut[R(c)]; g = lut[G(c)]; b = lut[B(c)];
-        } else {
-          if (briScale < 256) c = fast_color_scale(c, (uint8_t)briScale);
-          r = R(c); g = G(c); b = B(c);
-          if (gt) { r = gt[r]; g = gt[g]; b = gt[b]; }
-        }
-        if (doKelvin) {
-          r = div255((uint16_t)kR * r); g = div255((uint16_t)kG * g); b = div255((uint16_t)kB * b);
-        }
-        if (doABL) {
-          if (!wackyWS2815) colorSum += (uint32_t)r + g + b;
-          else              colorSum += ((r > g) ? ((r > b) ? r : b) : ((g > b) ? g : b));
-        }
+        encodeRgb3(c, lut, briScale, r, g, b);
         out[idxR] = r; out[idxG] = g; out[idxB] = b;
       }
 #endif
@@ -668,59 +678,7 @@ void BusDigital::updateFromBuffer(const PullPixelContext &ctx) {
   }
 
   // General path: RGBW, CCT, 16-bit, color-order map, ESP8266 DMA, per-pixel CCT, inverted channels
-  const int oldCCT = Bus::getCCT();
-  uint8_t lastCCT = 0;
-  bool hasLastCCT = false;
-  const bool busHasWhite = hasWhite();
-  const bool useABL = BusManager::_useABL;
-  const bool wackyWS2815 = (_milliAmpsPerLed >= 255);
-  const uint8_t numChannels = hasCCT() ? 5 : (busHasWhite ? 4 : 3);
-  const uint8_t* const lut = getBriGammaLut(briScale, gt, len);
-  uint32_t colorSum = 0;
-
-  for (uint16_t p = 0; p < len; ++p) {
-    const unsigned globalPix = start + p;
-    uint8_t pixCCT = 127;
-    uint32_t c = ctx.pullPixel(globalPix, pixCCT);
-
-    if (!ctx.uniformCCT && (!hasLastCCT || pixCCT != lastCCT)) {
-      BusManager::setSegmentCCT(pixCCT, ctx.correctWB);
-      lastCCT = pixCCT;
-      hasLastCCT = true;
-    }
-
-    unsigned busPix = (reversed ? (len - p - 1) : p) + skip;
-
-    CctPixel cct{};
-    if (c > 0) {
-      if (lut) {
-        c = RGBW32(lut[R(c)], lut[G(c)], lut[B(c)], lut[W(c)]);
-      } else {
-        if (briScale < 256) c = fast_color_scale(c, (uint8_t)briScale);
-        if (gt) c = RGBW32(gt[R(c)], gt[G(c)], gt[B(c)], gt[W(c)]);
-      }
-      if (Bus::_cct >= 1900) c = colorBalanceFromKelvin(Bus::_cct, c);
-      if (busHasWhite) c = autoWhiteCalc(c, cct, Bus::_cct);
-      if (useABL) {
-        const uint8_t r = R(c), g = G(c), b = B(c);
-        if (!wackyWS2815) {
-          if (_type == TYPE_WS2812_WWA) colorSum += cct.cw + 2 * cct.ww;
-          else colorSum += (uint32_t)r + g + b + (hasCCT() ? cct.ww + cct.cw : W(c));
-        } else {
-          colorSum += ((r > g) ? ((r > b) ? r : b) : ((g > b) ? g : b));
-        }
-      }
-    }
-
-    if (__builtin_expect(_hasColorOrderMap, 0)) {
-      const uint8_t colorOrder = _colorOrderMap.getPixelColorOrder(globalPix, _colorOrder);
-      translateLegacyColorOrder(c, cct, colorOrder, _colorOrder, numChannels, _protocolType);
-    }
-
-    _busPtr->setPixelColor(busPix, c, cct.wwcw);
-  }
-  _colorSum = colorSum;
-  if (!ctx.uniformCCT) Bus::setCCT(oldCCT);
+  Bus::updateFromBuffer(ctx);
 }
 // AI: end
 

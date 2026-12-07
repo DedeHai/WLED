@@ -16,7 +16,6 @@
 #include "const.h"
 #include "colors.h"
 #include "bus_config.h"
-#include "colors.h"
 #include "pin_manager.h"
 #include <vector>
 #include <memory>
@@ -102,7 +101,6 @@ typedef struct {
   const char *name;
 } LEDType;
 
-//parent class of BusDigital, BusPwm, and BusNetwork
 // physMap layout: 3 bytes per pixel, split into two arrays.
 //
 //   _physOwner[]  1 B/px owner code (prefers internal RAM)
@@ -111,14 +109,9 @@ typedef struct {
 //        PHYS_SEG_COMPOSE + 0      compose, 1D
 //        PHYS_SEG_COMPOSE + 1      compose, 2D
 //
-//   _physIdx[]    2 B/px payload (PSRAM when available)
+//   _physIdx[]    2 B/px payload (prefers internal RAM)
 //        direct owner -> index into the owning segment's own pixel buffer
 //        compose      -> logical index (1D) or x | (y << 8) (2D)
-//
-// The previous 4 B/px uint32 entry spent two of its bits on flags (2D / generic compose).
-// Folding the four compose variants into the sentinel range instead frees those bits, so
-// the owner fits into a single byte for up to 64 segments (MAX_NUM_SEGMENTS) and the
-// whole entry shrinks from 4 B/px to 3 B/px.
 static constexpr uint8_t  PHYS_SEG_BLACK   = 64;
 static constexpr uint8_t  PHYS_SEG_COMPOSE = 65;
 
@@ -169,50 +162,7 @@ struct PullPixelContext {
 
   // Out-of-line in bus_manager.cpp so a single copy serves all callers without bloating flash.
   uint32_t composeAffine(uint16_t x, uint16_t y, uint8_t &outCCT) const;
-
-  inline uint32_t pullPixel(uint16_t globalPix, uint8_t &outCCT) const {
-#ifndef WLED_DISABLE_PHYSMAP
-    if (globalPix < physMapLen) {
-      const uint8_t owner = physOwner[globalPix];
-      if (owner < PHYS_SEG_BLACK) {
-        uint32_t c = segPixels[owner][physIdx[globalPix]];
-        if (!allOpaque) {
-          const uint8_t op = segOpacity[owner];
-          if (op == 0) c = 0;
-          else if (op < 255) c = fast_color_scale(c, (uint8_t)(op + 1));
-        }
-        outCCT = segCCT[owner];
-        return c;
-      }
-      if (owner > PHYS_SEG_BLACK) {
-        // PHYS_SEG_COMPOSE + 0 = 1D, PHYS_SEG_COMPOSE + 1 = 2D
-        const bool is2D = (owner > PHYS_SEG_COMPOSE);
-        const uint16_t idx = physIdx[globalPix];
-        if (useAffine) {
-          const uint16_t ax = is2D ? (uint16_t)(idx & 0xFFu) : idx;
-          const uint16_t ay = is2D ? (uint16_t)(idx >> 8) : 0;
-          return composeAffine(ax, ay, outCCT);
-        }
-        return composeSlow(fxPtr, idx, is2D, outCCT);
-      }
-    }
-    return 0;
-#else
-    const uint16_t entry = invMap ? (globalPix < invMapLen ? invMap[globalPix] : 0xFFFFu) : globalPix;
-    if (entry == 0xFFFFu) return 0;
-    if (invMapPackedXY) {
-      if (useAffine) return composeAffine(entry & 0xFFu, entry >> 8, outCCT);
-      return composeSlow(fxPtr, entry, true, outCCT);
-    }
-    if (useAffine) {
-      const bool is2D = (matrixSize && entry < matrixSize);
-      const uint16_t ax = is2D ? (uint16_t)(entry % matrixW) : entry;
-      const uint16_t ay = is2D ? (uint16_t)(entry / matrixW) : 0;
-      return composeAffine(ax, ay, outCCT);
-    }
-    return composeSlow(fxPtr, entry, false, outCCT);
-#endif
-  }
+  uint32_t pullPixel(uint16_t globalPix, uint8_t &outCCT) const;
 };
 // AI: end
 
@@ -606,7 +556,7 @@ namespace BusManager {
 
   void updateGammaUse(bool forceTableUpdate = false);
   [[gnu::hot]] void     setPixelColor(unsigned pix, uint32_t c);
-  [[gnu::hot]] void updateFromBuffer(const PullPixelContext &ctx);
+  void updateFromBuffer(const PullPixelContext &ctx);
   [[gnu::hot]] uint32_t getPixelColor(unsigned pix);
   void        clearPixels(size_t n); // zero all bus encode buffers for first n physical pixels
   void        show();

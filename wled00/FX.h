@@ -849,6 +849,10 @@ class WS2812FX {
       _physMapHash(0),
       _physMapLen(0),
 #endif
+#ifdef ARDUINO_ARCH_ESP32
+      _stateMutex(nullptr),
+      _loopTask(nullptr),
+#endif
       _stateBuf(nullptr),
       _planBuf(nullptr),
       _renderBufCap(0),
@@ -869,13 +873,14 @@ class WS2812FX {
       _modeCount(MODE_COUNT),
       _segment_index(0),
       _mainSegment(0),
+#ifdef WLED_DISABLE_PHYSMAP
       _invMappingTable(nullptr),
       _invMappingSize(0),
+      _invMapPackedXY(false),
+#endif
       _logicalLength(0),
       _hasPanelGaps(false),
       _hasCustomFileMap(false),
-      _invMapPackedXY(false),
-      _realtimeMapFailed(false),
       customMappingSize(0),
       customMappingTable(nullptr),
       _lastShow(0),
@@ -888,13 +893,17 @@ class WS2812FX {
     }
 
     ~WS2812FX() {
+#ifdef ARDUINO_ARCH_ESP32
+      if (_stateMutex) { vSemaphoreDelete(_stateMutex); _stateMutex = nullptr; }
+#endif
       d_free(_stateBuf);
       d_free(_planBuf);
 #ifndef WLED_DISABLE_PHYSMAP
-      p_free(_physOwner);
-      p_free(_physIdx);
+      d_free(_physOwner);
+      d_free(_physIdx);
+#else
+      d_free(_invMappingTable);
 #endif
-      p_free(_invMappingTable);
       d_free(customMappingTable);
       _mode.clear();
       _modeData.clear();
@@ -920,7 +929,6 @@ class WS2812FX {
       resetSegments(),                            // marks all segments for reset
       makeAutoSegments(bool forceReset = false),  // will create segments based on configured outputs
       fixInvalidSegments(),                       // fixes incorrect segment configuration
-      prepareRealtimeMapping(bool enterRealtime), // swaps mapping direction for realtimeMode when needed
       show(),                                     // initiates LED output
       setTargetFps(unsigned fps),
       setupEffectData(),                          // add default effects to the list; defined in FX.cpp
@@ -943,7 +951,7 @@ class WS2812FX {
     inline void fill(uint32_t c) const                        { if (c == BLACK) { BusManager::blank(); return; } for (size_t i = 0; i < getLengthTotal(); i++) setPixelColor(i, c); }
     inline void trigger()                                     { _triggered = true; }  // Forces the next frame to be computed on all active segments.
     inline void setTransition(uint16_t t)                     { _transitionDur = t; } // sets transition time (in ms)
-    inline void invalidateStateCache() const                  { _stateCacheValid = false; }
+    inline void invalidateStateCache() const                  { if (lockRenderState(20)) { _stateCacheValid = false; unlockRenderState(); } else { _stateCacheValid = false; } }
     inline void appendSegment(uint16_t sStart=0, uint16_t sStop=30, uint16_t sStartY = 0, uint16_t sStopY = 1)
                                                               { if (_segments.size() < getMaxSegments()) { invalidateStateCache(); _segments.emplace_back(sStart,sStop,sStartY,sStopY); } }
     inline void suspend()                                     { _suspend = true; }    // will suspend (and canacel) strip.service() execution
@@ -994,7 +1002,6 @@ class WS2812FX {
     inline uint16_t getLength() const       { return _length; }           // returns actual amount of LEDs on a strip (2D matrix may have less LEDs than W*H)
     inline uint16_t getTransition() const   { return _transitionDur; }    // returns currently set transition duration time (in ms)
     uint16_t findPhysicalPixel(uint16_t logIdx) const;
-    uint16_t findLogicalPixel(uint16_t physIdx) const;
     inline uint16_t getMappedPixelIndex(uint16_t index) const {           // convert logical address to physical
       if (realtimeMode == REALTIME_MODE_INACTIVE || realtimeRespectLedMaps) return findPhysicalPixel(index);
       return index;
@@ -1096,12 +1103,21 @@ class WS2812FX {
 
     static bool resolveSegmentVirtualCoord(const SegRenderState &s, uint16_t logIdx, uint16_t x, uint16_t y, bool is2DCoord, uint16_t &outC, uint16_t &outR);
     bool panelPhysToXY(uint16_t phys, uint16_t &outX, uint16_t &outY) const;
-    uint16_t panelPhysToLogical(uint16_t phys) const;
     uint16_t panelLogicalToPhys(uint16_t logIdx) const;
-    bool loadInvMapFromFile(unsigned n);
-    bool loadForwardMapFromFile(unsigned n);
 #ifndef WLED_DISABLE_2D
-    void buildPanelGapMap(uint16_t* table, size_t tableLen, bool forward, bool* outHasGaps = nullptr, bool packXY = false) const;
+    void buildPanelGapMap(uint16_t* table, size_t tableLen, bool forward, bool* outHasGaps = nullptr, bool packXY = false, bool loadGapFile = true) const;
+#endif
+#ifdef WLED_DISABLE_PHYSMAP
+    void rebuildInvMapFromForward();
+#endif
+#ifdef ARDUINO_ARCH_ESP32
+    inline bool lockRenderState(uint32_t timeoutMs = 5) const { return !_stateMutex || xSemaphoreTake(_stateMutex, pdMS_TO_TICKS(timeoutMs)) == pdTRUE; }
+    inline void unlockRenderState() const { if (_stateMutex) xSemaphoreGive(_stateMutex); }
+    inline bool isLoopTask() const { return !_loopTask || xTaskGetCurrentTaskHandle() == _loopTask; }
+#else
+    inline bool lockRenderState(uint32_t = 5) const { return true; }
+    inline void unlockRenderState() const {}
+    inline bool isLoopTask() const { return true; }
 #endif
     void buildFrameStates(SegRenderState* states, uint8_t capacity, const uint32_t** segPixels, uint8_t* segOpacity, uint8_t* segCCT, uint8_t &numActive, bool &uniformCCT, uint8_t &uniformCCTVal, bool &allOpaque) const;
     uint8_t countActiveSegments() const;
@@ -1117,6 +1133,10 @@ class WS2812FX {
     uint16_t *_physIdx;
     uint32_t  _physMapHash;
     uint16_t  _physMapLen;
+#endif
+#ifdef ARDUINO_ARCH_ESP32
+    mutable SemaphoreHandle_t _stateMutex;
+    TaskHandle_t _loopTask;
 #endif
     // Heap-backed render scratch scales with active segments and is reused by pixel readback.
     mutable SegRenderState* _stateBuf;
@@ -1149,13 +1169,14 @@ class WS2812FX {
     uint8_t _segment_index;
     uint8_t _mainSegment;
 
+#ifdef WLED_DISABLE_PHYSMAP
     uint16_t* _invMappingTable;
     uint16_t  _invMappingSize;
+    bool      _invMapPackedXY;
+#endif
     uint16_t  _logicalLength;
     bool      _hasPanelGaps;
     bool      _hasCustomFileMap;
-    bool      _invMapPackedXY;
-    bool      _realtimeMapFailed;
     uint16_t  customMappingSize;
     uint16_t* customMappingTable;
     const SegRenderState* _frameStates = nullptr;

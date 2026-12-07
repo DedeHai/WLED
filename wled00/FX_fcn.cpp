@@ -1175,20 +1175,11 @@ void Segment::refreshLightCapabilities() const {
     return;
   }
 
-  // Traverse physical pixels once using resident mapping/panel math (no forward table needed)
-  const uint16_t physLen = strip.getLength();
-  const bool is2DSeg = strip.isMatrix && ((size_t)start + (size_t)startY * Segment::maxWidth + length() <= (size_t)Segment::maxWidth * Segment::maxHeight);
-  for (uint16_t phys = 0; phys < physLen; phys++) {
-    uint16_t logIdx = strip.findLogicalPixel(phys);
-    if (logIdx == 0xFFFFU) continue;
-    if (is2DSeg) {
-      const uint16_t x = logIdx % Segment::maxWidth;
-      const uint16_t y = logIdx / Segment::maxWidth;
-      if (x < start || x >= stop || y < startY || y >= stopY) continue;
-    } else {
-      if (logIdx < start || logIdx >= stop) continue;
-    }
-    unsigned index = phys;
+  // we must traverse each pixel in segment to determine its capabilities (as pixel may be mapped)
+  for (unsigned y = startY; y < stopY; y++) for (unsigned x = start; x < stop; x++) {
+    unsigned index = x + Segment::maxWidth * y;
+    index = strip.getMappedPixelIndex(index); // convert logical address to physical
+    if (index == 0xFFFF) continue;  // invalid/missing pixel
     for (unsigned b = 0; b < BusManager::getNumBusses(); b++) {
       const Bus *bus = BusManager::getBus(b);
       if (!bus || !bus->isOk()) break;
@@ -1345,7 +1336,11 @@ uint32_t Segment::color_from_palette(uint16_t i, bool mapping, bool moving, uint
 
 //do not call this method from system context (network callback)
 void WS2812FX::finalizeInit() {
-  _stateCacheValid = false;
+#ifdef ARDUINO_ARCH_ESP32
+  if (!_stateMutex) _stateMutex = xSemaphoreCreateMutex();
+  _loopTask = xTaskGetCurrentTaskHandle();
+#endif
+  invalidateStateCache();
   //reset segment runtimes
   restartRuntime();
 
@@ -1432,21 +1427,21 @@ void WS2812FX::finalizeInit() {
 
 void WS2812FX::updatePixelBuffer() {
 #ifndef WLED_DISABLE_PHYSMAP
-  p_free(_physOwner);
-  p_free(_physIdx);
+  d_free(_physOwner);
+  d_free(_physIdx);
   _physOwner = nullptr;
   _physIdx = nullptr;
   _physMapLen = 0;
   _physMapHash = 0;
   if (_length > 0) {
     _physOwner = static_cast<uint8_t*>(allocate_buffer(_length, BFRALLOC_PREFER_DRAM));
-    _physIdx = static_cast<uint16_t*>(allocate_buffer((size_t)_length * sizeof(uint16_t), BFRALLOC_PREFER_PSRAM | BFRALLOC_CLEAR));
+    _physIdx = static_cast<uint16_t*>(allocate_buffer((size_t)_length * sizeof(uint16_t), BFRALLOC_PREFER_DRAM | BFRALLOC_CLEAR));
     if (_physOwner && _physIdx) {
       _physMapLen = _length;
       memset(_physOwner, PHYS_SEG_BLACK, _physMapLen);
     } else {
-      p_free(_physOwner); _physOwner = nullptr;
-      p_free(_physIdx);   _physIdx = nullptr;
+      d_free(_physOwner); _physOwner = nullptr;
+      d_free(_physIdx);   _physIdx = nullptr;
     }
     DEBUG_PRINTF_P(PSTR("physMap buffer size: %uB\n"), (uint32_t)_length * 3);
   }
@@ -1526,59 +1521,41 @@ void WS2812FX::service() {
 
 // blend mode helpers and segblend() have moved to colors.h (shared with the bus layer)
 
-static bool isStatePixelClipped1D(int i, uint16_t clipStart, uint16_t clipStop, uint8_t style, uint16_t spatialProg) {
-  if (style != TRANSITION_FADE && clipStart != clipStop) {
-    const bool invert = clipStart > clipStop;
-    const int start = invert ? clipStop : clipStart;
-    const int stop  = invert ? clipStart : clipStop;
-    if (style == TRANSITION_FAIRY_DUST) {
-      const unsigned len = stop - start;
-      if (len < 2) return false;
-      const unsigned shuffled = hashInt(i) % len;
-      const unsigned pos = (shuffled * 0xFFFFU) / len;
-      return (spatialProg <= pos);
-    }
-    const bool iInside = (i >= start && i < stop);
-    return !iInside ^ invert;
+static bool isStatePixelClipped(int x, int y, bool is2D, uint16_t clipStart, uint16_t clipStop, uint16_t clipStartY, uint16_t clipStopY, uint8_t style, uint16_t spatialProg) {
+  if (style == TRANSITION_FADE) return false;
+  if (is2D ? (clipStart == clipStop && clipStartY == clipStopY) : (clipStart == clipStop)) return false;
+  const bool invertX = clipStart > clipStop;
+  const int cStartX = invertX ? clipStop   : clipStart;
+  const int cStopX  = invertX ? clipStart  : clipStop;
+  const bool invertY = clipStartY > clipStopY;
+  const int cStartY = invertY ? clipStopY  : clipStartY;
+  const int cStopY  = invertY ? clipStartY : clipStopY;
+  if (style == TRANSITION_FAIRY_DUST) {
+    const unsigned width = cStopX - cStartX;
+    const unsigned len = is2D ? width * (cStopY - cStartY) : width;
+    if (len < 2) return false;
+    const unsigned shuffled = hashInt(is2D ? (x + y * width) : x) % len;
+    const unsigned pos = (shuffled * 0xFFFFU) / len;
+    return spatialProg <= pos;
   }
-  return false;
-}
-
-static bool isStatePixelClippedXY(int x, int y, uint16_t clipStart, uint16_t clipStop, uint16_t clipStartY, uint16_t clipStopY, uint8_t style, uint16_t spatialProg) {
-  if (style != TRANSITION_FADE && (clipStart != clipStop || clipStartY != clipStopY)) {
-    const bool invertX = clipStart > clipStop;
-    const bool invertY = clipStartY > clipStopY;
-    const int cStartX = invertX ? clipStop   : clipStart;
-    const int cStopX  = invertX ? clipStart  : clipStop;
-    const int cStartY = invertY ? clipStopY  : clipStartY;
-    const int cStopY  = invertY ? clipStartY : clipStopY;
-    if (style == TRANSITION_FAIRY_DUST) {
-      const unsigned width = cStopX - cStartX;
-      const unsigned len = width * (cStopY - cStartY);
-      if (len < 2) return false;
-      const unsigned shuffled = hashInt(x + y * width) % len;
-      const unsigned pos = (shuffled * 0xFFFFU) / len;
-      return spatialProg <= pos;
-    }
-    if (style == TRANSITION_CIRCULAR_IN || style == TRANSITION_CIRCULAR_OUT) {
-      const int cx = (cStopX - cStartX + 1) / 2;
-      const int cy = (cStopY - cStartY + 1) / 2;
-      const bool out = (style == TRANSITION_CIRCULAR_OUT);
-      const unsigned prog = out ? spatialProg : 0xFFFFU - spatialProg;
-      int radius2 = max(cx, cy) * prog / 0xFFFF;
-      radius2 = 2 * radius2 * radius2;
-      if (radius2 == 0) return out;
-      const int dx = x - cx;
-      const int dy = y - cy;
-      const bool outside = dx * dx + dy * dy > radius2;
-      return out ? outside : !outside;
-    }
-    bool xInside = (x >= cStartX && x < cStopX); if (invertX) xInside = !xInside;
-    bool yInside = (y >= cStartY && y < cStopY); if (invertY) yInside = !yInside;
-    const bool notclipped = (style == TRANSITION_OUTSIDE_IN) ? (xInside || yInside) : (xInside && yInside);
-    return !notclipped;
+  if (is2D && (style == TRANSITION_CIRCULAR_IN || style == TRANSITION_CIRCULAR_OUT)) {
+    const int cx = (cStopX - cStartX + 1) / 2;
+    const int cy = (cStopY - cStartY + 1) / 2;
+    const bool out = (style == TRANSITION_CIRCULAR_OUT);
+    const unsigned prog = out ? spatialProg : 0xFFFFU - spatialProg;
+    int radius2 = max(cx, cy) * prog / 0xFFFF;
+    radius2 = 2 * radius2 * radius2;
+    if (radius2 == 0) return out;
+    const int dx = x - cx;
+    const int dy = y - cy;
+    const bool outside = dx * dx + dy * dy > radius2;
+    return out ? outside : !outside;
   }
-  return false;
+  bool xInside = (x >= cStartX && x < cStopX); if (invertX) xInside = !xInside;
+  if (!is2D) return !xInside;
+  bool yInside = (y >= cStartY && y < cStopY); if (invertY) yInside = !yInside;
+  const bool notclipped = (style == TRANSITION_OUTSIDE_IN) ? (xInside || yInside) : (xInside && yInside);
+  return !notclipped;
 }
 
 // AI: below section was generated by an AI
@@ -1607,19 +1584,6 @@ bool WS2812FX::panelPhysToXY(uint16_t phys, uint16_t &outX, uint16_t &outY) cons
   (void)phys; (void)outX; (void)outY;
 #endif
   return false;
-}
-
-uint16_t WS2812FX::panelPhysToLogical(uint16_t phys) const {
-#ifndef WLED_DISABLE_2D
-  if (!isMatrix) return phys;
-  uint16_t lx = 0, ly = 0;
-  if (panelPhysToXY(phys, lx, ly)) return ly * Segment::maxWidth + lx;
-  const unsigned matrixSize = (unsigned)Segment::maxWidth * Segment::maxHeight;
-  if (phys >= matrixSize && phys < _length) return phys;
-  return 0xFFFFU;
-#else
-  return phys;
-#endif
 }
 
 uint16_t WS2812FX::panelLogicalToPhys(uint16_t logIdx) const {
@@ -1651,40 +1615,10 @@ uint16_t WS2812FX::panelLogicalToPhys(uint16_t logIdx) const {
 #endif
 }
 
-uint16_t WS2812FX::findLogicalPixel(uint16_t physIdx) const {
-  if (physIdx >= _length) return 0xFFFFU;
-  if (_invMappingTable && physIdx < _invMappingSize) {
-    const uint16_t v = _invMappingTable[physIdx];
-    if (v == 0xFFFFU) return 0xFFFFU;
-    return _invMapPackedXY ? (uint16_t)((v >> 8) * Segment::maxWidth + (v & 0xFFu)) : v;
-  }
-  if (isMatrix && !_hasCustomFileMap && !_hasPanelGaps) return panelPhysToLogical(physIdx);
-  if (!_hasCustomFileMap && !isMatrix) return physIdx;
-  if (customMappingTable) {
-    for (uint16_t l = 0; l < customMappingSize; l++) {
-      if (customMappingTable[l] == physIdx) return l;
-    }
-  }
-  return 0xFFFFU;
-}
-
 uint16_t WS2812FX::findPhysicalPixel(uint16_t logIdx) const {
-  if (customMappingTable) {
-    return (logIdx < customMappingSize) ? customMappingTable[logIdx] : 0xFFFFU;
-  }
-  if (!isMatrix && !_hasCustomFileMap) return (logIdx < _length) ? logIdx : 0xFFFFU;
-  if (isMatrix && !_hasCustomFileMap && !_hasPanelGaps) return panelLogicalToPhys(logIdx);
-  if (_invMappingTable) {
-    uint16_t target = logIdx;
-    if (_invMapPackedXY) {
-      if (logIdx >= (uint32_t)Segment::maxWidth * Segment::maxHeight) return 0xFFFFU;
-      target = (uint16_t)((logIdx % Segment::maxWidth) | ((logIdx / Segment::maxWidth) << 8));
-    }
-    for (uint16_t p = 0; p < _invMappingSize; p++) {
-      if (_invMappingTable[p] == target) return p;
-    }
-  }
-  return 0xFFFFU;
+  if (customMappingTable) return (logIdx < customMappingSize) ? customMappingTable[logIdx] : 0xFFFFU;
+  if (isMatrix) return panelLogicalToPhys(logIdx);
+  return (logIdx < _length) ? logIdx : 0xFFFFU;
 }
 
 bool WS2812FX::resolveSegmentVirtualCoord(const SegRenderState &s, uint16_t logIdx, uint16_t x, uint16_t y, bool is2DCoord, uint16_t &outC, uint16_t &outR) {
@@ -1816,11 +1750,8 @@ void WS2812FX::buildFrameStates(SegRenderState* states, uint8_t capacity, const 
 
     uint8_t opacity = gamma8inv(seg.currentBri());
     if (opacity != 255) allOpaque = false;
-// AI: end
-    uint8_t opacityOld = opacity;
     uint8_t style = blendingStyle;
-    if (s.segO && style != TRANSITION_FADE) opacityOld = gamma8inv(s.segO->currentBri());
-    else opacityOld = opacity;
+    const uint8_t opacityOld = (s.segO && style != TRANSITION_FADE) ? gamma8inv(s.segO->currentBri()) : opacity;
     if ((w * h) == 1 || !s.segO) style = TRANSITION_FADE;
     s.opacity = opacity;
     s.opacityOld = opacityOld;
@@ -1929,6 +1860,7 @@ void WS2812FX::buildFrameStates(SegRenderState* states, uint8_t capacity, const 
     numActive++;
   }
 }
+// AI: end
 
 // AI: below section was generated by an AI
 // Builds the affine render plan used by the bus layer's fast-path compose.
@@ -2019,11 +1951,7 @@ uint32_t WS2812FX::composeLogicalPixel(uint32_t logOrXY, bool is2DXY, const SegR
     bool clipped = false;
     uint8_t pixelOpacity = s.opacity;
     if (s.segO && s.style != TRANSITION_FADE) {
-      if (s.is2DSeg) {
-        clipped = isStatePixelClippedXY(c, r, s.clipStart, s.clipStop, s.clipStartY, s.clipStopY, s.style, s.spatialProg) ^ s.invertClipping;
-      } else {
-        clipped = isStatePixelClipped1D(c, s.clipStart, s.clipStop, s.style, s.spatialProg) ^ s.invertClipping;
-      }
+      clipped = isStatePixelClipped(c, r, s.is2DSeg, s.clipStart, s.clipStop, s.clipStartY, s.clipStopY, s.style, s.spatialProg) ^ s.invertClipping;
       if (clipped) pixelOpacity = s.opacityOld;
     }
 
@@ -2070,49 +1998,16 @@ uint32_t WS2812FX::composeSlowCallback(const void* fxPtr, uint32_t logOrXY, bool
 void WS2812FX::rebuildPhysMap() {
   if (!_physOwner || !_physIdx || _physMapLen == 0) return;
 
-  if (!ensureRenderBuffers(countActiveSegments())) return;
-  SegRenderState* const states = _stateBuf;
-  uint8_t numActive = 0;
-  bool dummyUniform = true;
-  bool dummyAllOpaque = true;
-  uint8_t dummyCCT = 127;
-  buildFrameStates(states, _renderBufCap, nullptr, nullptr, nullptr, numActive, dummyUniform, dummyCCT, dummyAllOpaque);
-  _cachedNumActive = numActive;
-  _stateCacheValid = true;
+  if (!lockRenderState(20)) return;
+  _stateCacheValid = false;
+  if (!ensureCachedStates()) { unlockRenderState(); return; }
+  const SegRenderState* const states = _stateBuf;
+  const uint8_t numActive = _cachedNumActive;
 
   const uint16_t matrixW = Segment::maxWidth;
   const uint32_t matrixSize = (uint32_t)matrixW * Segment::maxHeight;
-  const bool usePanelMath = isMatrix && !_invMappingTable && !_hasCustomFileMap && !_hasPanelGaps;
 
-  for (uint16_t phys = 0; phys < _physMapLen; phys++) {
-    uint16_t logIdx = phys;
-    uint16_t x = 0, y = 0;
-    bool is2DCoord = false;
-    if (_invMappingTable) {
-      logIdx = (phys < _invMappingSize) ? _invMappingTable[phys] : 0xFFFFU;
-      if (logIdx == 0xFFFFU) {
-        _physOwner[phys] = PHYS_SEG_BLACK;
-        _physIdx[phys] = 0;
-        continue;
-      }
-      is2DCoord = isMatrix && (logIdx < matrixSize);
-      if (is2DCoord) { x = logIdx % matrixW; y = logIdx / matrixW; }
-    } else if (usePanelMath) {
-      if (panelPhysToXY(phys, x, y)) {
-        is2DCoord = true;
-        logIdx = y * matrixW + x;
-      } else if (phys >= matrixSize && phys < _length) {
-        logIdx = phys;
-      } else {
-        _physOwner[phys] = PHYS_SEG_BLACK;
-        _physIdx[phys] = 0;
-        continue;
-      }
-    } else {
-      is2DCoord = isMatrix && (logIdx < matrixSize);
-      if (is2DCoord) { x = logIdx % matrixW; y = logIdx / matrixW; }
-    }
-
+  auto assignPhys = [&](uint16_t phys, uint16_t logIdx, uint16_t x, uint16_t y, bool is2DCoord) __attribute__((noinline)) {
     uint8_t ownerSeg = PHYS_SEG_BLACK;
     uint16_t ownerPix = 0;
     bool needsCompose = false;
@@ -2143,7 +2038,41 @@ void WS2812FX::rebuildPhysMap() {
       _physOwner[phys] = ownerSeg;
       _physIdx[phys] = ownerPix;
     }
+  };
+
+  if (customMappingTable) {
+    // Custom /ledmap*.json or /2d-gaps.json: walk forward table directly (last-writer-wins on duplicates)
+    memset(_physOwner, PHYS_SEG_BLACK, _physMapLen);
+    memset(_physIdx, 0, (size_t)_physMapLen * sizeof(uint16_t));
+    for (uint16_t logIdx = 0; logIdx < customMappingSize; logIdx++) {
+      const uint16_t phys = customMappingTable[logIdx];
+      if (phys >= _physMapLen) continue;
+      const bool is2DCoord = isMatrix && (logIdx < matrixSize);
+      const uint16_t x = is2DCoord ? (logIdx % matrixW) : 0;
+      const uint16_t y = is2DCoord ? (logIdx / matrixW) : 0;
+      assignPhys(phys, logIdx, x, y, is2DCoord);
+    }
+  } else {
+    for (uint16_t phys = 0; phys < _physMapLen; phys++) {
+      uint16_t logIdx = phys;
+      uint16_t x = 0, y = 0;
+      bool is2DCoord = false;
+      if (isMatrix) {
+        if (panelPhysToXY(phys, x, y)) {
+          is2DCoord = true;
+          logIdx = y * matrixW + x;
+        } else if (phys >= matrixSize && phys < _length) {
+          logIdx = phys;
+        } else {
+          _physOwner[phys] = PHYS_SEG_BLACK;
+          _physIdx[phys] = 0;
+          continue;
+        }
+      }
+      assignPhys(phys, logIdx, x, y, is2DCoord);
+    }
   }
+  unlockRenderState();
 }
 
 void WS2812FX::ensurePhysMapValid() {
@@ -2180,125 +2109,81 @@ void WS2812FX::ensurePhysMapValid() {
 }
 #endif
 
-void WS2812FX::prepareRealtimeMapping(bool enterRealtime) {
-  if (enterRealtime) {
-    if (customMappingTable || _realtimeMapFailed || (!_hasCustomFileMap && !_hasPanelGaps)) return;
-#ifndef WLED_DISABLE_PHYSMAP
-    p_free(_physOwner);
-    p_free(_physIdx);
-    _physOwner = nullptr;
-    _physIdx = nullptr;
-    _physMapLen = 0;
-    _physMapHash = 0;
-#endif
-    p_free(_invMappingTable);
-    _invMappingTable = nullptr;
-    _invMappingSize = 0;
-    _invMapPackedXY = false;
-    if (!loadForwardMapFromFile(currentLedmap)) _realtimeMapFailed = true;
-  } else {
-    _realtimeMapFailed = false;
-#ifndef WLED_DISABLE_PHYSMAP
-    if (!customMappingTable && _physOwner && _physIdx && ((!_hasCustomFileMap && !_hasPanelGaps) || _invMappingTable)) return;
-#else
-    if (!customMappingTable && ((!_hasCustomFileMap && !isMatrix) || _invMappingTable)) return;
-#endif
-    if (customMappingTable) {
-      d_free(customMappingTable);
-      customMappingTable = nullptr;
-      customMappingSize = 0;
-    }
-    if (_hasCustomFileMap && !_invMappingTable) {
-      loadInvMapFromFile(currentLedmap);
-    } else if (isMatrix && !_invMappingTable && (_hasPanelGaps
-#ifdef WLED_DISABLE_PHYSMAP
-      || true
-#endif
-    )) {
-      setUpMatrix();
-    }
-#ifndef WLED_DISABLE_PHYSMAP
-    if (!_physOwner || !_physIdx) updatePixelBuffer();
-    ensurePhysMapValid();
-#endif
-  }
-}
-
 void WS2812FX::show() {
   BusManager::updateGammaUse(); // update gamma use in case something changed
   unsigned long showNow = millis();
   size_t diff = showNow - _lastShow;
 
   const bool renderSegments = (realtimeMode == REALTIME_MODE_INACTIVE || useMainSegmentOnly || realtimeOverride > REALTIME_OVERRIDE_NONE);
-  if (renderSegments) {
-    if (customMappingTable != nullptr) prepareRealtimeMapping(false);
 #ifndef WLED_DISABLE_PHYSMAP
-    ensurePhysMapValid();
+  if (renderSegments) ensurePhysMapValid();
 #endif
-  }
 
   while (!BusManager::canAllShow()) yield(); // wait for all buses to finish sending the previous frame
 
-  // Keep the previous frame if render scratch allocation fails.
-  if (renderSegments && ensureRenderBuffers(countActiveSegments())) {
-    SegRenderState* const states = _stateBuf;
-    SegPlan* const plans = _planBuf;
-    uint8_t numPlans = 0;
-    uint8_t numActive = 0;
-    bool uniformCCT = true;
-    bool allOpaque = true;
-    uint8_t uniformCCTVal = 127;
+  // Keep the previous frame if render scratch allocation fails or state lock times out.
+  if (renderSegments && lockRenderState(20)) {
+    if (ensureRenderBuffers(countActiveSegments())) {
+      SegRenderState* const states = _stateBuf;
+      SegPlan* const plans = _planBuf;
+      uint8_t numPlans = 0;
+      uint8_t numActive = 0;
+      bool uniformCCT = true;
+      bool allOpaque = true;
+      uint8_t uniformCCTVal = 127;
 
 #ifndef WLED_DISABLE_PHYSMAP
-    const uint32_t* segPixels[MAX_NUM_SEGMENTS];
-    uint8_t segOpacity[MAX_NUM_SEGMENTS];
-    uint8_t segCCT[MAX_NUM_SEGMENTS];
-    buildFrameStates(states, _renderBufCap, segPixels, segOpacity, segCCT, numActive, uniformCCT, uniformCCTVal, allOpaque);
+      const uint32_t* segPixels[MAX_NUM_SEGMENTS];
+      uint8_t segOpacity[MAX_NUM_SEGMENTS];
+      uint8_t segCCT[MAX_NUM_SEGMENTS];
+      buildFrameStates(states, _renderBufCap, segPixels, segOpacity, segCCT, numActive, uniformCCT, uniformCCTVal, allOpaque);
 #else
-    buildFrameStates(states, _renderBufCap, nullptr, nullptr, nullptr, numActive, uniformCCT, uniformCCTVal, allOpaque);
+      buildFrameStates(states, _renderBufCap, nullptr, nullptr, nullptr, numActive, uniformCCT, uniformCCTVal, allOpaque);
 #endif
-    _cachedNumActive = numActive;
-    _stateCacheValid = true;
-    const bool allAffine = buildSegPlans(states, numActive, plans, numPlans);
+      _cachedNumActive = numActive;
+      _stateCacheValid = true;
+      const bool allAffine = buildSegPlans(states, numActive, plans, numPlans);
 
-    _frameStates    = states;
-    _frameNumActive = numActive;
+      _frameStates    = states;
+      _frameNumActive = numActive;
 
-    PullPixelContext ctx{};
+      PullPixelContext ctx{};
 #ifndef WLED_DISABLE_PHYSMAP
-    ctx.segPixels      = segPixels;
-    ctx.segOpacity     = segOpacity;
-    ctx.segCCT         = segCCT;
-    ctx.physOwner      = _physOwner;
-    ctx.physIdx        = _physIdx;
-    ctx.physMapLen     = (_physOwner && _physIdx) ? _physMapLen : 0;
+      ctx.segPixels      = segPixels;
+      ctx.segOpacity     = segOpacity;
+      ctx.segCCT         = segCCT;
+      ctx.physOwner      = _physOwner;
+      ctx.physIdx        = _physIdx;
+      ctx.physMapLen     = (_physOwner && _physIdx) ? _physMapLen : 0;
 #else
-    ctx.invMap         = _invMappingTable;
-    ctx.invMapLen      = _invMappingSize;
-    ctx.matrixW        = Segment::maxWidth;
-    ctx.matrixSize     = isMatrix ? ((uint32_t)Segment::maxWidth * Segment::maxHeight) : 0;
-    ctx.invMapPackedXY = _invMapPackedXY;
+      ctx.invMap         = _invMappingTable;
+      ctx.invMapLen      = _invMappingSize;
+      ctx.matrixW        = Segment::maxWidth;
+      ctx.matrixSize     = isMatrix ? ((uint32_t)Segment::maxWidth * Segment::maxHeight) : 0;
+      ctx.invMapPackedXY = _invMapPackedXY;
 #endif
-    ctx.numActive   = numActive;
-    ctx.uniformCCT  = uniformCCT || cctFromRgb;
-    ctx.correctWB   = correctWB;
-    ctx.allOpaque   = allOpaque;
-    ctx.composeSlow = WS2812FX::composeSlowCallback;
-    ctx.fxPtr       = this;
-    ctx.plans       = plans;
-    ctx.numPlans    = numPlans;
-    ctx.useAffine   = allAffine;
-    ctx.linear1D    = !isMatrix && !_hasCustomFileMap && !_hasPanelGaps;
+      ctx.numActive   = numActive;
+      ctx.uniformCCT  = uniformCCT || cctFromRgb;
+      ctx.correctWB   = correctWB;
+      ctx.allOpaque   = allOpaque;
+      ctx.composeSlow = WS2812FX::composeSlowCallback;
+      ctx.fxPtr       = this;
+      ctx.plans       = plans;
+      ctx.numPlans    = numPlans;
+      ctx.useAffine   = allAffine;
+      ctx.linear1D    = !isMatrix && !_hasCustomFileMap && !_hasPanelGaps;
 
-    const int oldCCT = Bus::getCCT();
-    if (cctFromRgb) BusManager::setSegmentCCT(-1);
-    else if (uniformCCT) BusManager::setSegmentCCT(uniformCCTVal, correctWB);
+      const int oldCCT = Bus::getCCT();
+      if (cctFromRgb) BusManager::setSegmentCCT(-1);
+      else if (uniformCCT) BusManager::setSegmentCCT(uniformCCTVal, correctWB);
 
-    BusManager::updateFromBuffer(ctx);
-    Bus::setCCT(oldCCT);
+      BusManager::updateFromBuffer(ctx);
+      Bus::setCCT(oldCCT);
 
-    _frameStates    = nullptr;
-    _frameNumActive = 0;
+      _frameStates    = nullptr;
+      _frameNumActive = 0;
+    }
+    unlockRenderState();
   }
 
   // Paint overlays directly into bus encode buffers (after segment pull, before ABL & show)
@@ -2326,9 +2211,14 @@ uint32_t WS2812FX::getPixelColor(unsigned n) const {
   const uint16_t phys = (renderSegments || realtimeRespectLedMaps) ? findPhysicalPixel(n) : (uint16_t)n;
   if (phys >= _length) return 0; // unmapped / gap logical pixels read back as black
   if (renderSegments) {
-    if (!ensureCachedStates()) return 0;
-    uint8_t dummyOutCCT = 127;
-    return composeLogicalPixel(n, false, _stateBuf, _cachedNumActive, dummyOutCCT);
+    if (!lockRenderState(5)) return 0;
+    uint32_t c = 0;
+    if ((_stateCacheValid && _stateBuf) || (isLoopTask() && ensureCachedStates())) {
+      uint8_t dummyOutCCT = 127;
+      c = composeLogicalPixel(n, false, _stateBuf, _cachedNumActive, dummyOutCCT);
+    }
+    unlockRenderState();
+    return c;
   }
   return BusManager::getPixelColor(phys);
 }
@@ -2336,9 +2226,14 @@ uint32_t WS2812FX::getPixelColor(unsigned n) const {
 uint32_t WS2812FX::getPixelColorNoMap(unsigned n) const {
   if (n >= getLengthTotal()) return 0;
   if (realtimeMode == REALTIME_MODE_INACTIVE || useMainSegmentOnly || realtimeOverride > REALTIME_OVERRIDE_NONE) {
-    if (!ensureCachedStates()) return 0;
-    uint8_t dummyOutCCT = 127;
-    return composeLogicalPixel(n, false, _stateBuf, _cachedNumActive, dummyOutCCT);
+    if (!lockRenderState(5)) return 0;
+    uint32_t c = 0;
+    if ((_stateCacheValid && _stateBuf) || (isLoopTask() && ensureCachedStates())) {
+      uint8_t dummyOutCCT = 127;
+      c = composeLogicalPixel(n, false, _stateBuf, _cachedNumActive, dummyOutCCT);
+    }
+    unlockRenderState();
+    return c;
   }
   return (n < _length) ? BusManager::getPixelColor(n) : 0;
 }
@@ -2348,9 +2243,6 @@ void WS2812FX::setRealtimePixelColor(unsigned i, uint32_t c) {
     const Segment &seg = getMainSegment();
     if (seg.isActive() && i < seg.length()) seg.setPixelColorRaw(i, c);
   } else {
-    if (!realtimeOverride && realtimeRespectLedMaps && !customMappingTable && !_realtimeMapFailed && (_hasCustomFileMap || _hasPanelGaps)) {
-      prepareRealtimeMapping(true);
-    }
     setPixelColor(i, c);
   }
 }
@@ -2368,7 +2260,7 @@ void WS2812FX::restartRuntime() {
 void WS2812FX::setTransitionMode(bool start) {
   suspend();
   waitForIt();
-  _stateCacheValid = false;
+  invalidateStateCache();
   for (Segment &seg : _segments) {
     if (start) seg.startTransition(_transitionDur, TRANSITION_KIND_DEFAULT | _poweringOnOff); // set color kind to let startTransition() determine if we need a segment copy or not
     else seg.stopTransition();
@@ -2514,7 +2406,7 @@ void WS2812FX::purgeSegments() {
       _segments.erase(_segments.begin() + i);
     }
   if (deleted) {
-    _stateCacheValid = false;
+    invalidateStateCache();
     _segments.shrink_to_fit();
     setMainSegmentId(0);
   }
@@ -2529,7 +2421,7 @@ Segment& WS2812FX::getSegment(unsigned id) {
 // loop() context
 void WS2812FX::resetSegments() {
   if (isServicing()) return;
-  _stateCacheValid = false;
+  invalidateStateCache();
   _segments.clear();          // destructs all Segment as part of clearing
   _segments.emplace_back(0, isMatrix ? Segment::maxWidth : _length, 0, isMatrix ? Segment::maxHeight : 1);
   if (getActiveSegmentsNum() == 0) {
@@ -2543,7 +2435,7 @@ void WS2812FX::resetSegments() {
 
 void WS2812FX::makeAutoSegments(bool forceReset) {
   if (isServicing()) return;
-  _stateCacheValid = false;
+  invalidateStateCache();
   if (autoSegments) { //make one segment per bus
     unsigned segStarts[MAX_NUM_SEGMENTS] = {0};
     unsigned segStops [MAX_NUM_SEGMENTS] = {0};
@@ -2620,7 +2512,7 @@ void WS2812FX::makeAutoSegments(bool forceReset) {
 
 void WS2812FX::fixInvalidSegments() {
   if (isServicing()) return;
-  _stateCacheValid = false;
+  invalidateStateCache();
   //make sure no segment is longer than total (sanity check)
   for (size_t i = getSegmentsNum()-1; i > 0; i--) {
     if (isMatrix) {
@@ -2680,111 +2572,41 @@ void WS2812FX::printSize() {
 #ifndef WLED_DISABLE_PHYSMAP
   const uint32_t physMapBytesPerPixel = sizeof(*_physOwner) + sizeof(*_physIdx);
   DEBUG_PRINTF_P(PSTR("PhysMap: %u*%d=%uB\n"), physMapBytesPerPixel, (int)_physMapLen, _physMapLen*physMapBytesPerPixel);
-#endif
+#else
   if (_invMappingSize) DEBUG_PRINTF_P(PSTR("InvMap: %d*%d=%uB\n"), sizeof(uint16_t), (int)_invMappingSize, _invMappingSize*sizeof(uint16_t));
+#endif
+  if (customMappingSize) DEBUG_PRINTF_P(PSTR("Map: %d*%d=%uB\n"), sizeof(uint16_t), (int)customMappingSize, customMappingSize*sizeof(uint16_t));
 }
 #endif
 
 // AI: below section was generated by an AI
-// Helper to build _invMappingTable[_length] directly from /ledmap[n].json (no forward table needed)
-bool WS2812FX::loadInvMapFromFile(unsigned n) {
-  char fileName[32];
-  strcpy_P(fileName, PSTR("/ledmap"));
-  if (n) sprintf(fileName + 7, "%d", n);
-  strcat_P(fileName, PSTR(".json"));
-  if (!WLED_FS.exists(fileName)) return false;
-
-  p_free(_invMappingTable);
-  _invMappingTable = static_cast<uint16_t*>(allocate_buffer(sizeof(uint16_t) * _length, BFRALLOC_PREFER_PSRAM));
-  if (!_invMappingTable) {
-    _invMappingSize = 0;
-    _invMapPackedXY = false;
-    DEBUG_PRINTLN(F("ERROR LED invMap allocation error."));
-    return false;
-  }
-  _invMappingSize = _length;
-  memset(_invMappingTable, 0xFF, sizeof(uint16_t) * _length);
-  const bool packXY =
 #ifdef WLED_DISABLE_PHYSMAP
-    (isMatrix && getLengthTotal() <= (unsigned)Segment::maxWidth * Segment::maxHeight);
-#else
-    false;
-#endif
-  _invMapPackedXY = packXY;
-
-  File f = WLED_FS.open(fileName, "r");
-  if (f && f.find("\"map\"")) {
-    int value;
-    unsigned logIdx = 0;
-    const unsigned maxEntries = isMatrix ? getLengthTotal() : _length;
-    while (logIdx < maxEntries && readNextIntFromFile(f, value)) {
-      if (value >= 0 && value < (int)_length) {
-        _invMappingTable[value] = packXY
-          ? (uint16_t)((logIdx % Segment::maxWidth) | ((logIdx / Segment::maxWidth) << 8))
-          : (uint16_t)logIdx;
-      }
-      logIdx++;
-    }
-    f.close();
-    return true;
-  }
-  if (f) f.close();
-  p_free(_invMappingTable);
+void WS2812FX::rebuildInvMapFromForward() {
+  d_free(_invMappingTable);
   _invMappingTable = nullptr;
   _invMappingSize = 0;
   _invMapPackedXY = false;
-  return false;
-}
-// AI: end
-
-// Helper to load forward customMappingTable transiently during realtimeMode
-bool WS2812FX::loadForwardMapFromFile(unsigned n) {
-  d_free(customMappingTable);
-  customMappingTable = nullptr;
-  customMappingSize = 0;
-
-#ifndef WLED_DISABLE_2D
-  if (!_hasCustomFileMap && _hasPanelGaps && isMatrix) {
-    // Reconstruct forward map from panel[] + /2d-gaps.json
-    const unsigned mapSize = getLengthTotal();
-    customMappingTable = static_cast<uint16_t*>(d_malloc(sizeof(uint16_t) * mapSize));
-    if (!customMappingTable) return false;
-    customMappingSize = mapSize;
-    const unsigned matrixSize = (unsigned)Segment::maxWidth * Segment::maxHeight;
-    for (unsigned i = 0; i < matrixSize; i++) customMappingTable[i] = 0xFFFFU;
-    for (unsigned i = matrixSize; i < mapSize; i++) customMappingTable[i] = i;
-    buildPanelGapMap(customMappingTable, mapSize, true);
-    return true;
+  if (!customMappingTable || customMappingSize == 0 || _length == 0) return;
+  _invMappingTable = static_cast<uint16_t*>(allocate_buffer(sizeof(uint16_t) * _length, BFRALLOC_PREFER_DRAM));
+  if (!_invMappingTable) {
+    DEBUG_PRINTLN(F("ERROR LED invMap allocation error."));
+    return;
   }
-#endif
-
-  char fileName[32];
-  strcpy_P(fileName, PSTR("/ledmap"));
-  if (n) sprintf(fileName + 7, "%d", n);
-  strcat_P(fileName, PSTR(".json"));
-  if (!WLED_FS.exists(fileName)) return false;
-
-  const unsigned mapSize = isMatrix ? getLengthTotal() : _length;
-  customMappingTable = static_cast<uint16_t*>(d_malloc(sizeof(uint16_t) * mapSize));
-  if (!customMappingTable) return false;
-  memset(customMappingTable, 0xFF, sizeof(uint16_t) * mapSize);
-  File f = WLED_FS.open(fileName, "r");
-  if (f && f.find("\"map\"")) {
-    int value;
-    unsigned mapindex = 0;
-    while (mapindex < mapSize && readNextIntFromFile(f, value)) {
-      if (value < 0 || value >= (int)_length) value = 0xFFFF;
-      customMappingTable[mapindex++] = (uint16_t)value;
+  _invMappingSize = _length;
+  memset(_invMappingTable, 0xFF, sizeof(uint16_t) * _length);
+  const bool packXY = (isMatrix && customMappingSize <= (unsigned)Segment::maxWidth * Segment::maxHeight);
+  _invMapPackedXY = packXY;
+  for (uint16_t logIdx = 0; logIdx < customMappingSize; logIdx++) {
+    const uint16_t phys = customMappingTable[logIdx];
+    if (phys < _length) {
+      _invMappingTable[phys] = packXY
+        ? (uint16_t)((logIdx % Segment::maxWidth) | ((logIdx / Segment::maxWidth) << 8))
+        : logIdx;
     }
-    customMappingSize = mapSize;
-    f.close();
-    return true;
   }
-  if (f) f.close();
-  d_free(customMappingTable);
-  customMappingTable = nullptr;
-  return false;
 }
+#endif
+// AI: end
 
 // load custom mapping table from JSON file (called from finalizeInit() or deserializeState())
 // if this is a matrix set-up and default ledmap.json file does not exist, create mapping from panel information
@@ -2799,14 +2621,15 @@ bool WS2812FX::deserializeMap(unsigned n) {
   d_free(customMappingTable);
   customMappingTable = nullptr;
   customMappingSize = 0;
-  p_free(_invMappingTable);
+#ifdef WLED_DISABLE_PHYSMAP
+  d_free(_invMappingTable);
   _invMappingTable = nullptr;
   _invMappingSize = 0;
+  _invMapPackedXY = false;
+#endif
   _logicalLength = 0;
   _hasCustomFileMap = false;
   _hasPanelGaps = false;
-  _invMapPackedXY = false;
-  _realtimeMapFailed = false;
   currentLedmap = 0;
   if (n == 0 || isFile) interfaceUpdateCallMode = CALL_MODE_WS_SEND; // schedule WS update (to inform UI)
   uint32_t lengthTotalBefore = strip.getLengthTotal();
@@ -2848,48 +2671,74 @@ bool WS2812FX::deserializeMap(unsigned n) {
   }
   releaseJSONBufferLock();
 
+  // AI: below section was generated by an AI
+  unsigned mapSize = 0;
+  File f = WLED_FS.open(fileName, "r");
   if (isMatrix) {
     const unsigned matrixSize = Segment::maxWidth * Segment::maxHeight;
     unsigned entries = 0;
     unsigned numPhy = 0;
-    File f = WLED_FS.open(fileName, "r");
     if (f && f.find("\"map\"")) {
       int value;
-      while (entries++ < matrixSize && readNextIntFromFile(f, value)) {
+      while (entries < matrixSize && readNextIntFromFile(f, value)) {
+        entries++;
         if (value >= 0 && value < (int)_length) numPhy++;
       }
+      f.seek(0);
     }
-    if (f) f.close();
     if (entries > 0) {
-      const unsigned trailingCount = (_length > numPhy) ? _length - numPhy : 0;
-      _logicalLength = matrixSize + trailingCount;
+      mapSize = matrixSize + ((_length > numPhy) ? (_length - numPhy) : 0);
     }
   } else {
-    _logicalLength = _length;
+    mapSize = _length;
   }
-
-  if (_logicalLength > 0 && loadInvMapFromFile(n)) {
-    _hasCustomFileMap = true;
-    currentLedmap = n;
-    #ifdef WLED_DEBUG
-    DEBUG_PRINT(F("Loaded invMap:"));
-    for (unsigned i = 0; i < _invMappingSize; i++) {
+  if (mapSize > 0) {
+    customMappingTable = static_cast<uint16_t*>(allocate_buffer(sizeof(uint16_t) * mapSize, BFRALLOC_PREFER_DRAM));
+    if (customMappingTable) {
+      memset(customMappingTable, 0xFF, sizeof(uint16_t) * mapSize);
+      if (f && f.find("\"map\"")) {
+        int value;
+        unsigned mapindex = 0;
+        while (mapindex < mapSize && readNextIntFromFile(f, value)) {
+          if (value < 0 || value >= (int)_length) value = 0xFFFF;
+          customMappingTable[mapindex++] = (uint16_t)value;
+        }
+        customMappingSize = mapSize;
+        _logicalLength = mapSize;
+        _hasCustomFileMap = true;
+        currentLedmap = n;
+      }
+    } else {
+      DEBUG_PRINTLN(F("ERROR LED map allocation error."));
+    }
+  }
+  if (f) f.close();
+  if (!_hasCustomFileMap && customMappingTable) {
+    d_free(customMappingTable);
+    customMappingTable = nullptr;
+    customMappingSize = 0;
+  }
+  #ifdef WLED_DEBUG
+  if (customMappingSize) {
+    DEBUG_PRINT(F("Loaded ledmap:"));
+    for (unsigned i = 0; i < customMappingSize; i++) {
       if (!(i % Segment::maxWidth)) DEBUG_PRINTLN();
-      uint16_t v = _invMappingTable[i];
-      int logVal = (v < 0xFFFFU) ? (_invMapPackedXY ? (int)((v >> 8) * Segment::maxWidth + (v & 0xFFu)) : (int)v) : -1;
-      DEBUG_PRINTF_P(PSTR("%4d,"), logVal);
+      DEBUG_PRINTF_P(PSTR("%4d,"), customMappingTable[i] < 0xFFFFU ? customMappingTable[i] : -1);
     }
     DEBUG_PRINTLN();
-    #endif
   }
+  #endif
 
   if (strip.getLengthTotal() != lengthTotalBefore)
     strip.updatePixelBuffer();
-#ifndef WLED_DISABLE_PHYSMAP
+#ifdef WLED_DISABLE_PHYSMAP
+  rebuildInvMapFromForward();
+#else
   _physMapHash = 0;
   ensurePhysMapValid();
 #endif
   return _hasCustomFileMap;
+  // AI: end
 }
 
 

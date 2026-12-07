@@ -50,52 +50,93 @@ void WS2812FX::setUpMatrix() {
     if (_length > _logicalLength) _logicalLength = _length;
     _hasPanelGaps = false;
     _hasCustomFileMap = false;
-    _invMapPackedXY = false;
-    _realtimeMapFailed = false;
 
     d_free(customMappingTable);
     customMappingTable = nullptr;
     customMappingSize = 0;
-    p_free(_invMappingTable);
+#ifdef WLED_DISABLE_PHYSMAP
+    d_free(_invMappingTable);
     _invMappingTable = nullptr;
     _invMappingSize = 0;
+    _invMapPackedXY = false;
+#endif
 
-    unsigned matrixSize = Segment::maxWidth * Segment::maxHeight;
+    const unsigned matrixSize = Segment::maxWidth * Segment::maxHeight;
+    const bool hasGapsFile = WLED_FS.exists(F("/2d-gaps.json"));
 
-    // Only allocate _invMappingTable here if WLED_DISABLE_PHYSMAP or /2d-gaps.json is present.
     // Pure panel[] setups on _physMap builds compute phys<->log directly from panel[] with 0 mapping RAM.
+    // Only allocate customMappingTable when /2d-gaps.json is present (or _invMappingTable on WLED_DISABLE_PHYSMAP).
 #ifndef WLED_DISABLE_PHYSMAP
-    if (!WLED_FS.exists(F("/2d-gaps.json"))) {
-      _physMapHash = 0; // pure panel[] math needs no _invMappingTable
+    if (!hasGapsFile) {
+      _physMapHash = 0;
       return;
     }
-#endif
-    _invMappingTable = static_cast<uint16_t*>(allocate_buffer(sizeof(uint16_t) * _length, BFRALLOC_PREFER_PSRAM));
-
+    const unsigned mapSize = getLengthTotal();
+    customMappingTable = static_cast<uint16_t*>(allocate_buffer(sizeof(uint16_t) * mapSize, BFRALLOC_PREFER_DRAM));
+    if (customMappingTable) {
+      customMappingSize = mapSize;
+      for (unsigned i = 0; i < matrixSize; i++) customMappingTable[i] = 0xFFFFU;
+      for (unsigned i = matrixSize; i < mapSize; i++) customMappingTable[i] = (uint16_t)i;
+      buildPanelGapMap(customMappingTable, customMappingSize, true, &_hasPanelGaps, false, true);
+      if (!_hasPanelGaps) {
+        // Incomplete or unreadable /2d-gaps.json: drop table and use 0-RAM panel[] math
+        d_free(customMappingTable);
+        customMappingTable = nullptr;
+        customMappingSize = 0;
+      }
+      #ifdef WLED_DEBUG
+      if (customMappingSize) {
+        DEBUG_PRINT(F("Matrix ledmap:"));
+        for (unsigned i = 0; i < customMappingSize; i++) {
+          if (!(i % Segment::maxWidth)) DEBUG_PRINTLN();
+          DEBUG_PRINTF_P(PSTR("%4d,"), customMappingTable[i] < 0xFFFFU ? customMappingTable[i] : -1);
+          #if defined(CONFIG_IDF_TARGET_ESP32S2)
+          delay(1); // on S2 the CDC output can crash without a delay
+          #endif
+        }
+        DEBUG_PRINTLN();
+      }
+      #endif
+    } else { // memory allocation error
+      DEBUG_PRINTLN(F("ERROR 2D LED map allocation error."));
+      isMatrix = false;
+      panel.clear();
+      Segment::maxWidth = _length;
+      Segment::maxHeight = 1;
+      resetSegments();
+    }
+#else
+    _invMappingTable = static_cast<uint16_t*>(allocate_buffer(sizeof(uint16_t) * _length, BFRALLOC_PREFER_DRAM));
     if (_invMappingTable) {
       _invMappingSize = _length;
-      const bool packXY =
-#ifdef WLED_DISABLE_PHYSMAP
-        (_length <= matrixSize); // pure 2D matrix: pack x|(y<<8) to avoid per-pixel div/mod on ESP8266
-#else
-        false;
-#endif
+      const bool packXY = (_length <= matrixSize); // pure 2D matrix: pack x|(y<<8) to avoid per-pixel div/mod on ESP8266
       _invMapPackedXY = packXY;
       for (unsigned i = 0; i < _length; i++) {
         _invMappingTable[i] = (!packXY && i >= matrixSize) ? (uint16_t)i : 0xFFFFU;
       }
-      buildPanelGapMap(_invMappingTable, _invMappingSize, false, &_hasPanelGaps, packXY);
-
+      buildPanelGapMap(_invMappingTable, _invMappingSize, false, &_hasPanelGaps, packXY, hasGapsFile);
+      if (_hasPanelGaps) {
+        // Also keep forward customMappingTable in RAM for O(1) liveview/realtime/overlay lookups
+        const unsigned mapSize = getLengthTotal();
+        customMappingTable = static_cast<uint16_t*>(allocate_buffer(sizeof(uint16_t) * mapSize, BFRALLOC_PREFER_DRAM));
+        if (customMappingTable) {
+          customMappingSize = mapSize;
+          memset(customMappingTable, 0xFF, sizeof(uint16_t) * mapSize);
+          for (uint16_t phys = 0; phys < _invMappingSize; phys++) {
+            const uint16_t v = _invMappingTable[phys];
+            if (v == 0xFFFFU) continue;
+            const uint16_t logIdx = packXY ? (uint16_t)((v >> 8) * Segment::maxWidth + (v & 0xFFu)) : v;
+            if (logIdx < customMappingSize) customMappingTable[logIdx] = phys;
+          }
+        }
+      }
       #ifdef WLED_DEBUG
       DEBUG_PRINT(F("Matrix invMap:"));
-      for (unsigned i=0; i<_invMappingSize; i++) {
-        if (!(i%Segment::maxWidth)) DEBUG_PRINTLN();
+      for (unsigned i = 0; i < _invMappingSize; i++) {
+        if (!(i % Segment::maxWidth)) DEBUG_PRINTLN();
         uint16_t v = _invMappingTable[i];
         int logVal = (v < 0xFFFFU) ? (packXY ? (int)((v >> 8) * Segment::maxWidth + (v & 0xFFu)) : (int)v) : -1;
         DEBUG_PRINTF_P(PSTR("%4d,"), logVal);
-        #if defined(CONFIG_IDF_TARGET_ESP32S2)
-        delay(1); // on S2 the CDC output can crash without a delay
-        #endif
       }
       DEBUG_PRINTLN();
       #endif
@@ -107,6 +148,7 @@ void WS2812FX::setUpMatrix() {
       Segment::maxHeight = 1;
       resetSegments();
     }
+#endif
   }
 #ifndef WLED_DISABLE_PHYSMAP
   _physMapHash = 0; // force rebuild of _physMap
@@ -118,13 +160,13 @@ void WS2812FX::setUpMatrix() {
 
 
 #ifndef WLED_DISABLE_2D
-void WS2812FX::buildPanelGapMap(uint16_t* table, size_t tableLen, bool forward, bool* outHasGaps, bool packXY) const {
+void WS2812FX::buildPanelGapMap(uint16_t* table, size_t tableLen, bool forward, bool* outHasGaps, bool packXY, bool loadGapFile) const {
   if (!table || !tableLen) return;
   const unsigned matrixSize = (unsigned)Segment::maxWidth * Segment::maxHeight;
   int8_t* gapTable = nullptr;
-  char fileName[16];
-  strcpy_P(fileName, PSTR("/2d-gaps.json"));
-  if (WLED_FS.exists(fileName)) {
+  if (loadGapFile) {
+    char fileName[16];
+    strcpy_P(fileName, PSTR("/2d-gaps.json"));
     DEBUG_PRINT(F("Reading LED gap from "));
     DEBUG_PRINTLN(fileName);
     File f = WLED_FS.open(fileName, "r");
