@@ -1,0 +1,5 @@
+{
+  "name": "espnow_bench_test",
+  "build": { "libArchive": false },
+  "dependencies": {}
+}

@@ -537,8 +537,11 @@ void getSettingsJS(byte subPage, Print& settingsScript)
     printSetFormValue(settingsScript,PSTR("UP"),udpPort);
     printSetFormValue(settingsScript,PSTR("U2"),udpPort2);
   #ifndef WLED_DISABLE_ESPNOW
-    if (enableESPNow) printSetFormCheckbox(settingsScript,PSTR("EN"),useESPNowSync);
-    else              settingsScript.print(F("toggle('ESPNOW');"));  // hide ESP-NOW setting
+    if (enableESPNow) {
+      printSetFormCheckbox(settingsScript,PSTR("EN"),useESPNowSync);
+      printSetFormCheckbox(settingsScript,PSTR("ENM"),espNowMaster);
+      printSetFormValue(settingsScript,PSTR("ENK"),espNowNetName);
+    } else settingsScript.print(F("toggle('ESPNOW');"));  // hide ESP-NOW setting
   #else
     settingsScript.print(F("toggle('ESPNOW');"));  // hide ESP-NOW setting
   #endif

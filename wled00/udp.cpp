@@ -10,13 +10,6 @@ static constexpr size_t WLEDPACKETSIZE = 41+(WS2812FX::getMaxSegments()*UDP_SEG_
 #define UDP_IN_MAXSIZE 1472
 #define PRESUMED_NETWORK_DELAY 3 //how many ms could it take on avg to reach the receiver? This will be added to transmitted times
 
-typedef struct PartialEspNowPacket {
-  uint8_t magic;
-  uint8_t packet;
-  uint8_t noOfPackets;
-  uint8_t data[247];
-} partial_packet_t;
-
 void notify(byte callMode, bool followUp)
 {
 #ifndef WLED_DISABLE_ESPNOW
@@ -151,42 +144,9 @@ void notify(byte callMode, bool followUp)
 
 #ifndef WLED_DISABLE_ESPNOW
   if (enableESPNow && useESPNowSync && statusESPNow == ESP_NOW_STATE_ON) {
-    partial_packet_t buffer = {'W', 0, 1, {0}};
-    // send global data
-    DEBUG_PRINTLN(F("ESP-NOW sending first packet."));
-    const size_t bufferSize = sizeof(buffer.data)/sizeof(uint8_t);
-    size_t packetSize = 41;
-    size_t s0 = 0;
-    memcpy(buffer.data, udpOut, packetSize);
-    // stuff as many segments in first packet as possible (normally up to 5)
-    for (size_t i = 0; packetSize < bufferSize && i < s; i++) {
-      memcpy(buffer.data + packetSize, &udpOut[41+i*UDP_SEG_SIZE], UDP_SEG_SIZE);
-      packetSize += UDP_SEG_SIZE;
-      s0++;
-    }
-    if (s > s0) buffer.noOfPackets += 1 + ((s - s0) * UDP_SEG_SIZE) / bufferSize; // set number of packets
-    auto err = wled::espNow.send(ESPNOW_BROADCAST_ADDRESS, reinterpret_cast<const uint8_t*>(&buffer), packetSize+3);
-    if (!err && s0 < s) {
-      // send rest of the segments
-      buffer.packet++;
-      packetSize = 0;
-      for (size_t i = s0; i < s; i++) {
-        memcpy(buffer.data + packetSize, &udpOut[41+i*UDP_SEG_SIZE], UDP_SEG_SIZE);
-        packetSize += UDP_SEG_SIZE;
-        if (packetSize + UDP_SEG_SIZE < bufferSize) continue;
-        DEBUG_PRINTF_P(PSTR("ESP-NOW sending packet: %d (%u)\n"), (int)buffer.packet, packetSize+3);
-        err = wled::espNow.send(ESPNOW_BROADCAST_ADDRESS, reinterpret_cast<const uint8_t*>(&buffer), packetSize+3);
-        buffer.packet++;
-        packetSize = 0;
-        if (err) break;
-      }
-      if (!err && packetSize > 0) {
-        DEBUG_PRINTF_P(PSTR("ESP-NOW sending last packet: %d (%d)\n"), (int)buffer.packet, packetSize+3);
-        err = wled::espNow.send(ESPNOW_BROADCAST_ADDRESS, reinterpret_cast<const uint8_t*>(&buffer), packetSize+3);
-      }
-    }
-    if (err) {
-      DEBUG_PRINTLN(F("ESP-NOW sending packet failed."));
+    const size_t activeLen = 41 + s * UDP_SEG_SIZE;
+    if (!wled::espNow.sendSync(udpOut, activeLen, false)) {
+      DEBUG_PRINTLN(F("ESP-NOW sending sync failed."));
     }
   }
   if (udpConnected) 
@@ -203,9 +163,9 @@ void notify(byte callMode, bool followUp)
   notificationCount = followUp ? notificationCount + 1 : 0;
 }
 
-static void parseNotifyPacket(const uint8_t *udpIn) {
+static void parseNotifyPacket(const uint8_t *udpIn, bool bypassSelfSuppression = false, uint16_t networkDelayMs = PRESUMED_NETWORK_DELAY) {
   //ignore notification if received within a second after sending a notification ourselves
-  if (millis() - notificationSentTime < 1000) return;
+  if (!bypassSelfSuppression && millis() - notificationSentTime < 1000) return;
   if (udpIn[1] > 199) return; //do not receive custom versions
 
   //compatibilityVersionByte:
@@ -368,7 +328,7 @@ static void parseNotifyPacket(const uint8_t *udpIn) {
 
   if (applyEffects && version > 5) {
     uint32_t t = (udpIn[25] << 24) | (udpIn[26] << 16) | (udpIn[27] << 8) | (udpIn[28]);
-    t += PRESUMED_NETWORK_DELAY; //adjust trivially for network delay
+    t += networkDelayMs; //adjust for network / multi-hop relay delay
     t -= millis();
     strip.timebase = t;
     timebaseUpdated = true;
@@ -380,7 +340,7 @@ static void parseNotifyPacket(const uint8_t *udpIn) {
     tm.sec = (udpIn[30] << 24) | (udpIn[31] << 16) | (udpIn[32] << 8) | (udpIn[33]);
     tm.ms = (udpIn[34] << 8) | (udpIn[35]);
     if (udpIn[29] > toki.getTimeSource()) { //if sender's time source is more accurate
-      toki.adjust(tm, PRESUMED_NETWORK_DELAY); //adjust trivially for network delay
+      toki.adjust(tm, networkDelayMs); //adjust for network / multi-hop relay delay
       uint8_t ts = TOKI_TS_UDP;
       if (udpIn[29] > 99) ts = TOKI_TS_UDP_NTP;
       else if (udpIn[29] >= TOKI_TS_SEC) ts = TOKI_TS_UDP_SEC;
@@ -388,7 +348,7 @@ static void parseNotifyPacket(const uint8_t *udpIn) {
     } else if (timebaseUpdated && toki.getTimeSource() > 99) { //if we both have good times, get a more accurate timebase
       Toki::Time myTime = toki.getTime();
       uint32_t diff = toki.msDifference(tm, myTime);
-      strip.timebase -= PRESUMED_NETWORK_DELAY; //no need to presume, use difference between NTP times at send and receive points
+      strip.timebase -= networkDelayMs; //no need to presume, use difference between NTP times at send and receive points
       if (toki.isLater(tm, myTime)) {
         strip.timebase += diff;
       } else {
@@ -562,6 +522,11 @@ void handleNotifications()
   {
     DEBUG_PRINTF_P(PSTR("UDP notification from: %d.%d.%d.%d\n"), notifierUdp.remoteIP()[0], notifierUdp.remoteIP()[1], notifierUdp.remoteIP()[2], notifierUdp.remoteIP()[3]);
     parseNotifyPacket(udpIn);
+    #ifndef WLED_DISABLE_ESPNOW
+    if (enableESPNow && useESPNowSync && statusESPNow == ESP_NOW_STATE_ON) {
+      wled::espNow.relayUdpSync(udpIn, len);
+    }
+    #endif
     return;
   }
 
@@ -893,7 +858,13 @@ void espNowSentCB(uint8_t* address, uint8_t status) {
     DEBUG_PRINTF_P(PSTR("Message sent to " MACSTR ", status: %d\n"), MAC2STR(address), status);
 }
 
-// ESP-NOW message receive callback function
+// Called from wled::espNow.loop() on main loopTask once a complete ESP-NOW sync payload is reassembled
+void espNowSyncCB(const uint8_t* payload, size_t len, uint16_t delayMs) {
+  if (!payload || len < 41) return;
+  parseNotifyPacket(payload, true, static_cast<uint16_t>(PRESUMED_NETWORK_DELAY + delayMs));
+}
+
+// ESP-NOW message receive callback function (runs on Wi-Fi driver task)
 void espNowReceiveCB(uint8_t* address, uint8_t* data, uint8_t len, signed int rssi, bool broadcast) {
   formatHexBytes(address, 6, last_signal_src);
 
@@ -905,6 +876,9 @@ void espNowReceiveCB(uint8_t* address, uint8_t* data, uint8_t len, signed int rs
 
   // usermods hook can override processing
   if (UsermodManager::onEspNowMessage(address, data, len)) return;
+
+  // Hand off WLED v2 ('w','E') and legacy ('W') sync/beacon frames to main loop via lock-free SPSC queue
+  if (wled::espNow.enqueueRx(address, data, len, static_cast<int8_t>(rssi), broadcast)) return;
 
   bool knownRemote = false;
   for (const auto& mac : linked_remotes) {
@@ -920,70 +894,8 @@ void espNowReceiveCB(uint8_t* address, uint8_t* data, uint8_t len, signed int rs
   }
 
   // handle WiZ Mote data
-  if (data[0] == 0x91 || data[0] == 0x81 || data[0] == 0x80) {
+  if (len > 0 && (data[0] == 0x91 || data[0] == 0x81 || data[0] == 0x80)) {
     handleWiZdata(data, len);
-    return;
-  }
-
-  partial_packet_t *buffer = reinterpret_cast<partial_packet_t *>(data);
-  if (len < 3 || !broadcast || buffer->magic != 'W' || !useESPNowSync || WLED_CONNECTED) {
-    DEBUG_PRINTLN(F("ESP-NOW unexpected packet, not syncing or connected to WiFi."));
-    return;
-  }
-
-  static uint8_t *udpIn = nullptr;
-  static uint8_t packetsReceived = 0;
-  static uint8_t segsReceived = 0;
-  static unsigned long lastProcessed = 0;
-
-  if (buffer->packet == 0) {
-    packetsReceived = 0; // it will increment later (this is to make sure we start counting packets correctly)
-    if (udpIn == nullptr) {
-      udpIn = (uint8_t *)malloc(WLEDPACKETSIZE); // we cannot use stack as we are in callback
-      if (!udpIn) return; // memory alocation failed
-      DEBUG_PRINTLN(F("ESP-NOW inited UDP buffer."));
-    }
-    memcpy(udpIn, buffer->data, len-3); // global data (41 bytes + up to 5 segments)
-    segsReceived = (len - 3 - 41) / UDP_SEG_SIZE;
-  } else if (buffer->packet == packetsReceived && udpIn && ((len - 3) / UDP_SEG_SIZE) * UDP_SEG_SIZE == (len-3)) {
-    // we received a packet full of segments
-    if (segsReceived >= MAX_NUM_SEGMENTS) {
-      // we are already past max segments, just ignore
-      DEBUG_PRINTLN(F("ESP-NOW received segments past maximum."));
-      len = 3;
-    } else if ((segsReceived + ((len - 3) / UDP_SEG_SIZE)) >= MAX_NUM_SEGMENTS) {
-      len = ((MAX_NUM_SEGMENTS - segsReceived) * UDP_SEG_SIZE) + 3; // we have reached max number of segments
-    }
-    if (len > 3) {
-      memcpy(udpIn + 41 + (segsReceived * UDP_SEG_SIZE), buffer->data, len-3);
-      segsReceived += (len - 3) / UDP_SEG_SIZE;
-    }
-  } else {
-    // any out of order packet or incorrectly sized packet or if we have no UDP buffer will abort
-    DEBUG_PRINTF_P(PSTR("ESP-NOW incorrect packet: %d (%d) [%d]\n"), (int)buffer->packet, (int)len-3, (int)UDP_SEG_SIZE);
-    if (udpIn) free(udpIn);
-    udpIn = nullptr;
-    packetsReceived = 0;
-    segsReceived = 0;
-    return;
-  }
-  if (!udpIn) return;
-
-  packetsReceived++;
-  DEBUG_PRINTF_P(PSTR("ESP-NOW packet received: %d (%d/%d) s:[%d/%d]\n"), (int)buffer->packet, (int)packetsReceived, (int)buffer->noOfPackets, (int)segsReceived, MAX_NUM_SEGMENTS);
-  if (packetsReceived >= buffer->noOfPackets) {
-    // last packet received
-    if (millis() - lastProcessed > 250) {
-      DEBUG_PRINTLN(F("ESP-NOW processing complete message."));
-      parseNotifyPacket(udpIn);
-      lastProcessed = millis();
-    } else {
-      DEBUG_PRINTLN(F("ESP-NOW ignoring complete message."));
-    }
-    free(udpIn);
-    udpIn = nullptr;
-    packetsReceived = 0;
-    segsReceived = 0;
   }
 }
 #endif

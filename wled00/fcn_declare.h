@@ -312,6 +312,7 @@ void sendSysInfoUDP();
 #ifndef WLED_DISABLE_ESPNOW
 void espNowSentCB(uint8_t* address, uint8_t status);
 void espNowReceiveCB(uint8_t* address, uint8_t* data, uint8_t len, signed int rssi, bool broadcast);
+void espNowSyncCB(const uint8_t* payload, size_t len, uint16_t delayMs);
 #endif
 
 //network.cpp

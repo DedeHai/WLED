@@ -614,6 +614,8 @@ bool deserializeConfig(JsonObject doc, bool fromFS) {
 
 #ifndef WLED_DISABLE_ESPNOW
   CJSON(useESPNowSync, if_sync[F("espnow")]);
+  CJSON(espNowMaster, if_sync[F("enMaster")]);
+  getStringFromJson(espNowNetName, if_sync[F("enNet")], 33, true);
 #endif
 
   JsonObject if_sync_recv = if_sync[F("recv")];
@@ -1193,6 +1195,8 @@ void serializeConfig(JsonObject root) {
 
 #ifndef WLED_DISABLE_ESPNOW
   setConfigValue(if_sync, F("espnow"), useESPNowSync);
+  setConfigValue(if_sync, F("enMaster"), espNowMaster);
+  setConfigValue(if_sync, F("enNet"), espNowNetName);
 #endif
 
   JsonObject if_sync_recv = if_sync.createNestedObject(F("recv"));

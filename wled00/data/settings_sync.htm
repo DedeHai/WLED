@@ -89,7 +89,11 @@ UDP Port: <input name="UP" type="number" min="1" max="65535" class="d5" required
 <i class="warn">Disabled. Enable ESP-NOW in WiFi settings.<br></i>
 </div>
 <div id="ESPNOW">
-Use ESP-NOW sync: <input type="checkbox" name="EN"><br><i>(in AP mode or no WiFi)</i><br>
+Use ESP-NOW sync: <input type="checkbox" name="EN"><br>
+Master (off-grid leader): <input type="checkbox" name="ENM"><br>
+Network name: <input type="text" name="ENK" maxlength="32"><br>
+<i>Nodes with the same name sync without linking MACs.<br>
+Leave blank to auto-match WiFi SSID (or use Linked MACs).</i><br>
 </div>
 </div>
 <div class="sec">

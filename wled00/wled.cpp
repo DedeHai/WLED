@@ -114,6 +114,7 @@ void WLED::loop()
   handleIR();
   #endif
   #ifndef WLED_DISABLE_ESPNOW
+  wled::espNow.loop();
   handleRemote();
   #endif
   #ifndef WLED_DISABLE_ALEXA
@@ -816,6 +817,19 @@ void WLED::initConnection()
   if (!WLED_WIFI_CONFIGURED) {
     DEBUG_PRINTLN(F("No connection configured."));
     if (!apActive) initAP();        // instantly go to ap mode
+    #ifndef WLED_DISABLE_ESPNOW
+    if (!apActive && enableESPNow) { // AP_BEHAVIOR_BUTTON_ONLY skipped initAP(): start silent STA radio on apChannel for ESP-NOW
+      WiFi.mode(WIFI_STA);
+      #ifdef ARDUINO_ARCH_ESP32
+        #if defined(SOC_WIFI_SUPPORT_5G) && (ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 4, 2))
+        WiFi.setBandMode(WIFI_BAND_MODE_2G_ONLY);
+        #endif
+        esp_wifi_set_channel(apChannel, WIFI_SECOND_CHAN_NONE);
+      #else
+        wifi_set_channel(apChannel);
+      #endif
+    }
+    #endif
   } else if (!apActive) {
     if (apBehavior == AP_BEHAVIOR_ALWAYS) {
       DEBUG_PRINTLN(F("Access point ALWAYS enabled."));
@@ -902,13 +916,14 @@ void WLED::initConnection()
   if (enableESPNow) {
     wled::espNow.onDataSent(espNowSentCB);     // see udp.cpp
     wled::espNow.onDataRcvd(espNowReceiveCB);  // see udp.cpp
+    wled::espNow.onSyncRcvd(espNowSyncCB);     // see udp.cpp
     bool espNowOK;
     if (apActive) {
       DEBUG_PRINTLN(F("ESP-NOW initing in AP mode."));
       #ifdef ESP32
       wled::espNow.setWiFiBandwidth(WIFI_IF_AP, WIFI_BW_HT20); // Only needed for ESP32 in case you need coexistence with ESP8266 in the same network
       #endif //ESP32
-      espNowOK = wled::espNow.begin(apChannel, WIFI_IF_AP);  // Same channel must be used for both AP and ESP-NOW note: could also pass channel 0, which means "use current WiFi channel" (both on ESP8266 and ESP32)
+      espNowOK = wled::espNow.begin(0, WIFI_IF_AP);  // channel 0 tracks current WiFi/AP channel cleanly across switches
     } else {
       DEBUG_PRINTLN(F("ESP-NOW initing in STA mode."));
       espNowOK = wled::espNow.begin(); // Use no parameters to start ESP-NOW on same channel as WiFi, in STA mode
@@ -1038,7 +1053,13 @@ void WLED::handleConnection()
       sendImprovStateResponse(0x03, true);
       improvActive = 2;
     }
-    if (now - lastReconnectAttempt > ((stac) ? 300000 : 18000) && wifiConfigured) {
+    #ifndef WLED_DISABLE_ESPNOW
+    // Hold off destructive 18 s Wi-Fi teardown while synced over ESP-NOW or acting as off-grid Master
+    const bool espNowHoldoff = (enableESPNow && useESPNowSync && statusESPNow == ESP_NOW_STATE_ON && wled::espNow.shouldHoldoffReconnect());
+    #else
+    const bool espNowHoldoff = false;
+    #endif
+    if (!espNowHoldoff && now - lastReconnectAttempt > ((stac) ? 300000 : 18000) && wifiConfigured) {
       if (improvActive == 2) improvActive = 3;
       DEBUG_PRINTF_P(PSTR("Last reconnect (%lus) too old (@ %lus).\n"), lastReconnectAttempt/1000, nowS);
       if (++selectedWiFi >= multiWiFi.size()) selectedWiFi = 0; // we couldn't connect, try with another network from the list
@@ -1054,8 +1075,25 @@ void WLED::handleConnection()
       // if AP was enabled more than 10min after boot or if client was connected more than 10min after boot do not disconnect AP mode
       if (now < 2*WLED_AP_TIMEOUT) {
         dnsServer.stop();
-        WiFi.softAPdisconnect(true);
-        apActive = false;
+        #ifndef WLED_DISABLE_ESPNOW
+        if (enableESPNow) {
+          // Keep STA radio alive on the active ESP-NOW channel so Temporary AP expiry doesn't kill ESP-NOW
+          const uint8_t keepCh = (wled::espNow.getSyncedChannel() >= 1 && wled::espNow.getSyncedChannel() <= 13) ? wled::espNow.getSyncedChannel() : apChannel;
+          WiFi.softAPdisconnect(false);
+          WiFi.mode(WIFI_STA);
+          apActive = false;
+          #ifdef ARDUINO_ARCH_ESP32
+          esp_wifi_set_channel(keepCh, WIFI_SECOND_CHAN_NONE);
+          #else
+          wifi_set_channel(keepCh);
+          #endif
+          statusESPNow = wled::espNow.begin(0, WIFI_IF_STA) ? ESP_NOW_STATE_ON : ESP_NOW_STATE_ERROR;
+        } else
+        #endif
+        {
+          WiFi.softAPdisconnect(true);
+          apActive = false;
+        }
         DEBUG_PRINTF_P(PSTR("Temporary AP disabled (@ %lus).\n"), nowS);
       }
     }
@@ -1099,6 +1137,11 @@ void WLED::handleConnection()
       if (improvActive > 1) sendImprovIPRPCResult(ImprovRPCType::Command_Wifi);
     }
     initInterfaces();
+    #ifndef WLED_DISABLE_ESPNOW
+    if (enableESPNow && statusESPNow == ESP_NOW_STATE_ON) {
+      wled::espNow.onWiFiConnected();
+    }
+    #endif
     userConnected();
     UsermodManager::connected();
     lastMqttReconnectAttempt = 0; // force immediate update
