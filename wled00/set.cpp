@@ -502,7 +502,6 @@ void handleSettingsSet(AsyncWebServerRequest *request, byte subPage)
 
     #ifndef WLED_DISABLE_ESPNOW
     useESPNowSync = request->hasArg(F("EN"));
-    espNowMaster  = request->hasArg(F("ENM"));
     if (request->hasArg(F("ENK"))) {
       strlcpy(espNowNetName, request->arg(F("ENK")).c_str(), 33);
       trimString(espNowNetName);

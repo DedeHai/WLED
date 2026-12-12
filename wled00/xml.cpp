@@ -539,7 +539,6 @@ void getSettingsJS(byte subPage, Print& settingsScript)
   #ifndef WLED_DISABLE_ESPNOW
     if (enableESPNow) {
       printSetFormCheckbox(settingsScript,PSTR("EN"),useESPNowSync);
-      printSetFormCheckbox(settingsScript,PSTR("ENM"),espNowMaster);
       printSetFormValue(settingsScript,PSTR("ENK"),espNowNetName);
     } else settingsScript.print(F("toggle('ESPNOW');"));  // hide ESP-NOW setting
   #else
