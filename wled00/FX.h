@@ -218,7 +218,7 @@ extern byte realtimeMode;           // used in getMappedPixelIndex()
 #define FX_MODE_LAKE                    75
 #define FX_MODE_METEOR                  76
 //#define FX_MODE_METEOR_SMOOTH           77  // replaced by Meteor
-#define FX_MODE_COPY                    77
+//#define FX_MODE_COPY                    77  // retired: replaced by MOD_COPY modifier
 #define FX_MODE_RAILWAY                 78
 #define FX_MODE_RIPPLE                  79
 #define FX_MODE_TWINKLEFOX              80
@@ -435,6 +435,34 @@ typedef enum mapping1D2D {
 class WS2812FX;
 class FontManager;
 
+#ifndef WLED_DISABLE_MODIFIERS
+enum SegModType : uint8_t {
+  MOD_COPY     = 0,  // source-replacing: copy segment / live lower stack
+  MOD_COLOR    = 1,  // brightness / hue / saturation adjust
+  MOD_ROTATE   = 2,  // 2D animated/static 3-shear rotate
+  MOD_ZOOM     = 3,  // 2D animated/static zoom (sine between min & max)
+  MOD_BLUR_X   = 4,  // linear-light O(N) Gaussian-like blur
+  MOD_SMOOTH_T = 5,  // time-based EMA smoothing
+  MOD_COUNT
+};
+#define MOD_FLAG_ON        0x01 // modifier active
+#define MOD_FLAG_STACK     0x02 // set: run on composed _pixels stack after blend; clear: run on segment buffer before blend
+#define MOD_COPY_AXIS      0x04 // MOD_COPY: swap X/Y axes (2D)
+#define MOD_COPY_RIGHT     0x08 // MOD_COPY: right-align when source/dest sizes differ
+#define MOD_COPY_BOTTOM    0x10 // MOD_COPY: bottom-align when source/dest sizes differ (2D)
+#define MOD_GEO_EDGE_MASK  0x0C // MOD_ROTATE/ZOOM edge mode in bits 2..3: 0=crop, 1=wrap, 2=mirror
+#define MOD_ROT_CCW        0x10 // MOD_ROTATE: counter-clockwise direction
+
+struct SegMod {
+  uint8_t   type;       // SegModType
+  uint8_t   flags;      // MOD_FLAG_* + type-specific bits
+  uint8_t   p[3];       // modifier parameters (COPY:[srcId], COLOR:[bri,hue,sat], ROT:[spd,ang], ZOOM:[spd,start,end], BLUR/SMOOTH:[amt])
+  uint16_t  state;      // animation phase (ROTATE/ZOOM) or golden-ratio rounding phase (SMOOTH_T)
+  uint32_t *history;    // persistent per-pixel history buffer (MOD_SMOOTH_T)
+  uint32_t  historyLen;
+};
+#endif
+
 // segment, 96 bytes
 class Segment {
   public:
@@ -476,6 +504,10 @@ class Segment {
       bool    check2  : 1;        // checkmark 2
       bool    check3  : 1;        // checkmark 3
     };
+#ifndef WLED_DISABLE_MODIFIERS
+    SegMod   *mods;
+    uint8_t   modCnt;
+#endif
     uint8_t   blendMode;          // segment blending modes: top, bottom, add, subtract, difference, average, multiply, divide, lighten, darken, screen, overlay, hardlight, softlight, dodge, burn, stencil
     char     *name;               // segment name
 
@@ -597,6 +629,10 @@ class Segment {
     , check1(false)
     , check2(false)
     , check3(false)
+#ifndef WLED_DISABLE_MODIFIERS
+    , mods(nullptr)
+    , modCnt(0)
+#endif
     , blendMode(0)
     , name(nullptr)
     , step(0)
@@ -681,6 +717,17 @@ class Segment {
     inline uint16_t dataSize() const { return _dataLen; }
     bool allocateData(size_t len);  // allocates effect data buffer in heap and clears it
     void deallocateData();          // deallocates (frees) effect data buffer from heap
+#ifndef WLED_DISABLE_MODIFIERS
+    void clearMods();
+    void freeModBufs();
+    bool allocMods(uint8_t count);
+    void copyMods(const Segment &orig);
+    SegMod* findMod(uint8_t type) const;
+    inline bool hasMod(uint8_t type) const { return findMod(type) != nullptr; }
+#else
+    inline void clearMods() {}
+    inline void freeModBufs() {}
+#endif
     inline static unsigned getUsedSegmentData()            { return Segment::_usedSegmentData; }
     /**
       * Flags that before the next effect is calculated,
@@ -859,6 +906,17 @@ class WS2812FX {
       _renderBufCap(0),
       _cachedNumActive(0),
       _stateCacheValid(false),
+#ifndef WLED_DISABLE_MODIFIERS
+      _modScratch(nullptr),
+      _modScratchLen(0),
+      _modTransformScratch(nullptr),
+      _modTransformScratchLen(0),
+      _stackBuf(nullptr),
+      _stackBufLen(0),
+      _stackCCT(nullptr),
+      _stackCCTLen(0),
+      _stackBufValid(false),
+#endif
       _suspend(false),
       _brightness16(DEFAULT_BRIGHTNESS << 8),
       _length(DEFAULT_LED_COUNT),
@@ -905,6 +963,12 @@ class WS2812FX {
 #else
       d_free(_invMappingTable);
 #endif
+#ifndef WLED_DISABLE_MODIFIERS
+      p_free(_modScratch);
+      p_free(_modTransformScratch);
+      p_free(_stackBuf);
+      p_free(_stackCCT);
+#endif
       d_free(customMappingTable);
       _mode.clear();
       _modeData.clear();
@@ -931,6 +995,10 @@ class WS2812FX {
       makeAutoSegments(bool forceReset = false),  // will create segments based on configured outputs
       fixInvalidSegments(),                       // fixes incorrect segment configuration
       show(),                                     // initiates LED output
+#ifndef WLED_DISABLE_MODIFIERS
+      applyModifiers(Segment &seg, bool stack, uint32_t diff, uint32_t *buf, uint32_t bufLen, bool &needsTransformScratch),
+      freeAllModBufs(),
+#endif
       setTargetFps(unsigned fps),
       setupEffectData(),                          // add default effects to the list; defined in FX.cpp
       waitForIt();                                // wait until frame is over (service() has finished or time for 1 frame has passed)
@@ -952,7 +1020,20 @@ class WS2812FX {
     inline void fill(uint32_t c) const                        { if (c == BLACK) { BusManager::blank(); return; } for (size_t i = 0; i < getLengthTotal(); i++) setPixelColor(i, c); }
     inline void trigger()                                     { _triggered = true; }  // Forces the next frame to be computed on all active segments.
     inline void setTransition(uint16_t t)                     { _transitionDur = t; } // sets transition time (in ms)
-    inline void invalidateStateCache() const                  { if (lockRenderState(20)) { _stateCacheValid = false; unlockRenderState(); } else { _stateCacheValid = false; } }
+    inline void invalidateStateCache() const                  {
+      if (lockRenderState(20)) {
+        _stateCacheValid = false;
+#ifndef WLED_DISABLE_MODIFIERS
+        _stackBufValid = false;
+#endif
+        unlockRenderState();
+      } else {
+        _stateCacheValid = false;
+#ifndef WLED_DISABLE_MODIFIERS
+        _stackBufValid = false;
+#endif
+      }
+    }
     inline void appendSegment(uint16_t sStart=0, uint16_t sStop=30, uint16_t sStartY = 0, uint16_t sStopY = 1)
                                                               { if (_segments.size() < getMaxSegments()) { invalidateStateCache(); _segments.emplace_back(sStart,sStop,sStartY,sStopY); } }
     inline void suspend()                                     { _suspend = true; }    // will suspend (and canacel) strip.service() execution
@@ -1103,6 +1184,7 @@ class WS2812FX {
     };
 
     static bool resolveSegmentVirtualCoord(const SegRenderState &s, uint16_t logIdx, uint16_t x, uint16_t y, bool is2DCoord, uint16_t &outC, uint16_t &outR);
+    static void blendStatePixel(const SegRenderState &s, uint16_t logIdx, uint16_t x, uint16_t y, bool is2DCoord, uint32_t &accum, uint8_t &outCCT);
     bool panelPhysToXY(uint16_t phys, uint16_t &outX, uint16_t &outY) const;
     uint16_t panelLogicalToPhys(uint16_t logIdx) const;
 #ifndef WLED_DISABLE_2D
@@ -1120,13 +1202,21 @@ class WS2812FX {
     inline void unlockRenderState() const {}
     inline bool isLoopTask() const { return true; }
 #endif
-    void buildFrameStates(SegRenderState* states, uint8_t capacity, const uint32_t** segPixels, uint8_t* segOpacity, uint8_t* segCCT, uint8_t &numActive, bool &uniformCCT, uint8_t &uniformCCTVal, bool &allOpaque) const;
+    void buildFrameStates(SegRenderState* states, uint8_t capacity, const uint32_t** segPixels, uint8_t* segOpacity, uint8_t* segCCT, uint8_t &numActive, bool &uniformCCT, uint8_t &uniformCCTVal, bool &allOpaque,
+                          const uint32_t* const* modPixels = nullptr, const uint32_t* const* modOldPixels = nullptr) const;
     uint8_t countActiveSegments() const;
     bool ensureRenderBuffers(uint8_t numSegments) const;
     bool ensureCachedStates() const;
     bool buildSegPlans(const SegRenderState* states, uint8_t numActive, SegPlan* plans, uint8_t &numPlans) const;
     uint32_t composeLogicalPixel(uint32_t logOrXY, bool is2DXY, const SegRenderState* states, uint8_t numActive, uint8_t &outCCT) const;
     static uint32_t composeSlowCallback(const void* fxPtr, uint32_t logOrXY, bool is2DXY, uint8_t &outCCT);
+#ifndef WLED_DISABLE_MODIFIERS
+    void runCopyMod(Segment &seg, size_t segIdx, const SegMod &m, bool liveStack,
+                    const uint32_t *stackBuf = nullptr, uint32_t stackBufLen = 0,
+                    const SegRenderState *states = nullptr, uint8_t numStates = 0,
+                    const uint32_t *srcPixelsOverride = nullptr);
+    void compositeSegmentToBuffer(const SegRenderState &s, uint32_t *dst, uint8_t *dstCCT, uint32_t dstLen) const;
+#endif
 #ifndef WLED_DISABLE_PHYSMAP
     void rebuildPhysMap();
     void ensurePhysMapValid();
@@ -1145,6 +1235,19 @@ class WS2812FX {
     mutable uint8_t _renderBufCap;
     mutable uint8_t _cachedNumActive;
     mutable bool _stateCacheValid;
+#ifndef WLED_DISABLE_MODIFIERS
+// AI: below section was generated by an AI
+    uint32_t *_modScratch;
+    uint32_t  _modScratchLen;
+    uint32_t *_modTransformScratch;
+    uint32_t  _modTransformScratchLen;
+    uint32_t *_stackBuf;
+    uint32_t  _stackBufLen;
+    uint8_t  *_stackCCT;
+    uint32_t  _stackCCTLen;
+    mutable bool _stackBufValid;
+// AI: end
+#endif
     std::vector<Segment> _segments;
 
     volatile bool _suspend;

@@ -42,7 +42,6 @@ struct CHSV32;
 // WLED gamma correction lookup tables with runtime-adjustable gamma
 class WLEDGamma {
   public:
-    [[gnu::hot]] static uint32_t inverseGamma32(uint32_t color);    // apply inverse Gamma to RGBW32 color
     static void calcGammaTable(float gamma);                        // re-calculates & fills gamma tables
     static inline const uint8_t* gammaTable() { return gammaT; }
     static inline uint8_t gammaGeneration() { return gammaGen; }
@@ -50,6 +49,9 @@ class WLEDGamma {
     static inline uint8_t rawInverseGamma8(uint8_t val) { return gammaT_inv[val]; } // get value from inverse Gamma table
     static inline uint32_t Correct32(uint32_t color) {                              // apply Gamma to RGBW32 color
       return RGBW32(gammaT[R(color)], gammaT[G(color)], gammaT[B(color)], gammaT[W(color)]);
+    }
+    static inline uint32_t inverseGamma32(uint32_t color) { // apply inverse Gamma to RGBW32 color
+      return RGBW32(gammaT_inv[R(color)], gammaT_inv[G(color)], gammaT_inv[B(color)], gammaT_inv[W(color)]);
     }
   private:
     static uint8_t gammaT[];
@@ -61,9 +63,27 @@ class WLEDGamma {
 #define gamma32inv(c) WLEDGamma::inverseGamma32(c)
 #define gamma8inv(c)  WLEDGamma::rawInverseGamma8(c)
 [[gnu::hot, gnu::pure]] uint32_t color_blend(uint32_t c1, uint32_t c2 , uint8_t blend);
-inline uint32_t color_blend16(uint32_t c1, uint32_t c2, uint16_t b) { return color_blend(c1, c2, b >> 8); };
+// Inlineable SWAR color blend for hot loops; most callers should use the out-of-line color_blend() wrapper to save flash
+static inline __attribute__((always_inline)) uint32_t color_blend_inline(uint32_t color1, uint32_t color2, uint8_t blend) {
+  // min / max blend checking is omitted: calls with 0 or 255 are rare, checking lowers overall performance
+  constexpr uint32_t TWO_CHANNEL_MASK = 0x00FF00FF; // mask for R and B channels or W and G if negated (poorman's SIMD; https://github.com/wled/WLED/pull/4568#discussion_r1986587221)
+  uint32_t rb1 =  color1       & TWO_CHANNEL_MASK;  // extract R & B channels from color1
+  uint32_t wg1 = (color1 >> 8) & TWO_CHANNEL_MASK;  // extract W & G channels from color1 (shifted for multiplication later)
+  uint32_t rb2 =  color2       & TWO_CHANNEL_MASK;  // extract R & B channels from color2
+  uint32_t wg2 = (color2 >> 8) & TWO_CHANNEL_MASK;  // extract W & G channels from color2 (shifted for multiplication later)
+  uint32_t rb3 = ((((rb1 << 8) | rb2) + (rb2 - rb1) * blend) >> 8) &  TWO_CHANNEL_MASK; // blend red and blue
+  uint32_t wg3 = (((wg1 << 8)  | wg2) + (wg2 - wg1) * blend)       & ~TWO_CHANNEL_MASK; // negated mask for white and green
+  return rb3 | wg3;
+}
 [[gnu::hot, gnu::pure]] uint32_t color_add(uint32_t, uint32_t, bool preserveCR = false);
 [[gnu::hot, gnu::pure]] uint32_t color_fade(uint32_t c1, uint8_t amount, bool video = false);
+inline uint32_t color_blend16(uint32_t c1, uint32_t c2, uint16_t b) { return color_blend(c1, c2, b >> 8); };
+inline uint32_t avg2Floor(uint32_t a, uint32_t b) {
+  return (((a ^ b) & 0xFEFEFEFEu) >> 1) + (a & b); // fast floor((x + y) / 2) without channel unpacking
+}
+inline uint32_t avg2Ceil(uint32_t a, uint32_t b) {
+  return (a | b) - (((a ^ b) & 0xFEFEFEFEu) >> 1); // fast ceil((x + y) / 2)  without channel unpacking
+}
 
 // --- segment blending modes (see "bm" in index.js) ---
 // Fast modes (0=top, 1=bottom, 2=add, 16=stencil) stay inline; remaining modes live out-of-line
@@ -82,7 +102,6 @@ static inline uint32_t segblend(uint8_t blendMode, uint32_t t, uint32_t b) {
     default: return segblend_slow(blendMode, t, b);
   }
 }
-void adjust_color(CRGBW& rgb, int32_t hueShift, int32_t satChange,int32_t valueChange);
 
 [[gnu::hot, gnu::pure]] uint32_t ColorFromPalette(const CRGBPalette16 &pal, unsigned index, uint8_t brightness = (uint8_t)255U, TBlendType blendType = LINEARBLEND);
 CRGBPalette16 generateHarmonicRandomPalette(const CRGBPalette16 &basepalette);
@@ -331,5 +350,21 @@ uint32_t colorCalApply8(ColorCalState &state, uint32_t color, uint8_t bri, int16
 // Apply calibration for PWM buses; writes calibrated duty cycles into duty[] (R, G, B, [W | WW, CW]).
 void colorCalApplyPwm(ColorCalState &state, uint32_t color, int16_t cctValue, float pwmBri, ColorCalMode mode, unsigned *duty);
 // AI: end
+
+/*
+ * color adjustment in HSV color space (converts RGB to HSV and back), color conversions are not 100% accurate!
+ * shifts hue, increase brightness, decreases saturation (if not black)
+ * note: inputs are 32bit to speed up the function, useful input value ranges are -255 to +255
+ * note2: if only one hue change is needed, use CRGBW.adjust_hue() instead (much faster)
+ */
+static inline __attribute__((always_inline)) void adjust_color(CRGBW& rgb, int32_t hueShift, int32_t satChange, int32_t valueChange) {
+  if ((rgb.color32 & 0x00FFFFFFu) == 0) return; // keep RGB black (don't lift black/W-only pixels to RGB white)
+  CHSV32 hsv;
+  rgb2hsv(rgb, hsv); // convert to HSV
+  hsv.h += (hueShift << 8); // shift hue (hue is 16 bits)
+  hsv.s = (int)hsv.s + satChange < 0 ? 0 : ((int)hsv.s + satChange > 255 ? 255 : (int)hsv.s + satChange);
+  hsv.v = (int)hsv.v + valueChange < 0 ? 0 : ((int)hsv.v + valueChange > 255 ? 255 : (int)hsv.v + valueChange);
+  hsv2rgb_spectrum(hsv, rgb); // convert back to RGB
+}
 
 #endif
