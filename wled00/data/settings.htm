@@ -3,14 +3,15 @@
 <head>
 	<meta charset="UTF-8">
 	<meta content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" name="viewport">
+	<meta name="color-scheme" content="dark">
 	<title>WLED Settings</title>
 	<style>
 		html {
 			--h: 9vh;
+			background: #111; /* paint dark canvas immediately before style.css loads */
 			visibility: hidden; /* unhidden by loadResources() once style.css loads */
 		}
 		body {
-			background: #111; /* match style.css to avoid white flash while loading */
 			height: 100px;
 			margin: 0 auto;
 			max-width: 520px;
