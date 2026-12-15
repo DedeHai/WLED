@@ -4,6 +4,27 @@
 	<meta charset="UTF-8">
 	<meta content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" name="viewport">
 	<title>WLED Settings</title>
+	<style>
+		html {
+			--h: 9vh;
+			visibility: hidden; /* unhidden by loadResources() once style.css loads */
+		}
+		body {
+			background: #111; /* match style.css to avoid white flash while loading */
+			height: 100px;
+			margin: 0 auto;
+			max-width: 520px;
+		}
+		button {
+			display: block;
+			border-radius: var(--h);
+			font-size: clamp(1rem, 6vw, 2rem);
+			height: var(--h);
+			width: calc(100% - 40px);
+			margin: 2vh auto 0;
+			padding: 0;
+		}
+	</style>
 	<script>
 		// load common.js with retry on error
 		(function loadFiles() {
@@ -17,26 +38,6 @@
 			document.head.appendChild(l);
 		})();
 	</script>
-	<style>
-		body {
-			height: 100px;
-			margin: 0 auto;
-			max-width: 520px;
-		}
-		html {
-			--h: 9vh;
-			visibility: hidden; /* unhidden by loadResources() once style.css loads */
-		}
-		button {
-			display: block;
-			border-radius: var(--h);
-			font-size: clamp(1rem, 6vw, 2rem);
-			height: var(--h);
-			width: calc(100% - 40px);
-			margin: 2vh auto 0;
-			padding: 0;
-		}
-	</style>
 </head>
 <body>
 <button type=submit id="b" onclick="window.location=getURL('/')">Back</button>
