@@ -2011,7 +2011,7 @@ static void nsStepSolver(NsContext& ctx, NsBaseState* base, uint8_t c1, uint8_t 
   int16_t* div = v0;
   uint8_t* dyeTmp = ctx.scratch;
 
-  // 0. Optional buoyancy / radial gravity (used by Thermal Rift, Vortex Reactor, Rayleigh, Lava, Navier Ink)
+  // 0. Optional buoyancy / radial gravity (used by Thermal Rift, Vortex Reactor, Rayleigh, Lava)
   if (ctx.dmode != 0 && (ctx.gy != 0 || ctx.gR != 0)) {
     int32_t rsum = 0;
     for (int32_t y = 0; y < simH; y++) {
@@ -2183,19 +2183,24 @@ static void nsStepSolver(NsContext& ctx, NsBaseState* base, uint8_t c1, uint8_t 
   }
 
   for (int32_t iter = 0; iter < NS_ITERS; iter++) {
-    for (int32_t y = 1; y < simH - 1; y++) {
+    // Alternate forward/backward sweeps (Symmetric Gauss-Seidel) to eliminate directional pressure bias
+    bool rev = (iter & 1) != 0;
+    int32_t yStart = rev ? (simH - 2) : 1, yEnd = rev ? 0 : (simH - 1), yStep = rev ? -1 : 1;
+    int32_t xStart = rev ? (simW - 2) : 1, xEnd = rev ? 0 : (simW - 1), xStep = rev ? -1 : 1;
+    for (int32_t y = yStart; y != yEnd; y += yStep) {
       int32_t row = y * simW;
-      for (int32_t x = 1; x < simW - 1; x++) {
+      for (int32_t x = xStart; x != xEnd; x += xStep) {
         int32_t idx = row + x;
         int32_t pSum = p[idx - 1] + p[idx + 1] + p[idx - simW] + p[idx + simW];
         p[idx] = (int16_t)nsClamp((div[idx] + pSum + 2) >> 2, -8192, 8192);
       }
     }
-    for (int32_t x = 0; x < simW; x++) {
+    int32_t bxStart = rev ? (simW - 1) : 0, bxEnd = rev ? -1 : simW;
+    for (int32_t x = bxStart; x != bxEnd; x += xStep) {
       nsColGsBorder(p, div, simW, simH, wrap, walls, x, 0);
       nsColGsBorder(p, div, simW, simH, wrap, walls, x, simH - 1);
     }
-    for (int32_t y = 1; y < simH - 1; y++) {
+    for (int32_t y = yStart; y != yEnd; y += yStep) {
       nsColGsBorder(p, div, simW, simH, wrap, walls, 0, y);
       nsColGsBorder(p, div, simW, simH, wrap, walls, simW - 1, y);
     }
@@ -2225,6 +2230,10 @@ static void nsStepSolver(NsContext& ctx, NsBaseState* base, uint8_t c1, uint8_t 
   uint8_t fadeDec = 0;
   if (c2 > 0) {
     uint32_t rawFade = (((uint32_t)c2 * c2) >> 4) + (uint32_t)c2;
+  //  if (c2 > 128) {                                      // extra fade authority in upper half of slider without affecting c2 <= 128
+  //    uint32_t hi = (uint32_t)(c2 - 128);
+  //    rawFade += hi * hi;
+  //  }
     uint16_t fadeStep = (uint16_t)((rawFade * (uint32_t)dtQ8) >> 8);
     if (fadeStep < 1) fadeStep = 1;
     base->fadeAcc += fadeStep;
@@ -2426,6 +2435,9 @@ static void mode_2D_navier_ink(void) {
   int32_t yInk = (ctx.rows - 1) << 8;                    // bottom-row dye nozzle Y in Q8 pixels
   int32_t yVel = yInk - ((ctx.rows << 8) / ctx.simH);    // velocity nozzle Y, 1 sim-cell above the bottom row
   int32_t rad8 = nsClamp((460 * ctx.radScaleQ8) >> 8, 224, 1400); // nozzle radius in Q8 pixels
+  int32_t maxX = (ctx.cols - 1) << 8;
+  int32_t jAmp = (ctx.cols << 8) / (numF << 1);          // Perlin X-jitter range (~half nozzle spacing, Q8)
+  int32_t gxPos[32];                                     // reuse jittered nozzle X between velocity & dye passes
   uint8_t basePal = (uint8_t)(st->base.colorPhaseQ8 >> 8);
 
   for (int32_t i = 0; i < numF; i++) {
@@ -2433,19 +2445,22 @@ static void mode_2D_navier_ink(void) {
     st->phaseQ8[i] = (uint16_t)(st->phaseQ8[i] + ((st->freq[i] * dtQ8) >> 8));
     uint8_t ph = (uint8_t)(st->phaseQ8[i] >> 8);         // 0..255 cycle angle
     uint8_t w  = sin8_t(ph);                             // 0..255 pulse wave
-    int32_t gx = (((2 * i + 1) * (ctx.cols << 8)) / (2 * numF)) - 128; // evenly spaced nozzle X in Q8 pixels
-    int32_t vy = ((220 + ((w * 240) >> 8)) * ctx.velMagQ8) >> 8;       // pulsing upward jet speed
-    int32_t vx = (nsSinS8((uint8_t)(ph << 1)) * vy) >> 10;              // subtle side-to-side flutter at 2x frequency
+    int32_t jitter = (((int32_t)perlin8((uint16_t)(i * 5731), (uint16_t)(st->phaseQ8[i] >> 2)) - 128) * jAmp) >> 7;
+    int32_t gx = (((2 * i + 1) * (ctx.cols << 8)) / (2 * numF)) - 128 + jitter; // evenly spaced nozzle X + Perlin jitter (Q8)
+    if (!ctx.wrap) gx = nsClamp(gx, 0, maxX);
+    gxPos[i] = gx;
+    int32_t vy = ((100 + ((w * 340) >> 8)) * ctx.velMagQ8) >> 8;       // pulsing upward jet speed
+    int32_t vx = (((int32_t)perlin8((uint16_t)(i * 731), (uint16_t)(st->phaseQ8[i] >> 1)) - 128) * vy) >> 8; // random smooth angular sway per flame
     nsInjectQ8(ctx, gx, yVel, vx, -vy, 0, rad8, 180);                  // inject upward velocity only (col=0)
   }
   nsStepSolver(ctx, &st->base, SEGMENT.custom1, SEGMENT.custom2);
   // Inject flame base dye after advection so fast upward jets never tear black gaps into the nozzle rows
   for (int32_t i = 0; i < numF; i++) {
     uint8_t w  = sin8_t((uint8_t)(st->phaseQ8[i] >> 8));
-    int32_t gx = (((2 * i + 1) * (ctx.cols << 8)) / (2 * numF)) - 128;
-    int32_t mix = nsClamp(36 + ((SEGMENT.intensity * 115) >> 8) + ((w * (45 + ((SEGMENT.intensity * 80) >> 8))) >> 8), 28, 240); // dye opacity driven by Activity + pulse
+    //int32_t mix = nsClamp(36 + ((SEGMENT.intensity * 115) >> 8) + ((w * (45 + ((SEGMENT.intensity * 80) >> 8))) >> 8), 28, 240); // dye opacity driven by Activity + pulse
+    int32_t mix = nsClamp(16 + (SEGMENT.intensity >> 2) + ((w * (32 + ((SEGMENT.intensity * 80) >> 8))) >> 8), 5, 200); // dye opacity driven by Activity + pulse
     uint32_t col = nsPal((uint8_t)(basePal + i * 36));
-    nsInjectQ8(ctx, gx, yInk, 0, 0, col, rad8, mix);     // inject color only (vx=vy=0)
+    nsInjectQ8(ctx, gxPos[i], yInk, 0, 0, col, rad8, mix); // inject color only at same jittered X (vx=vy=0)
   }
 }
 static const char _data_FX_MODE_NS_NAVIER_INK[] PROGMEM =
