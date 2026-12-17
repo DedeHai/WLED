@@ -1632,30 +1632,15 @@ static constexpr int16_t NS_VMAX = 1400; // High-shear additive velocity cap
 static constexpr int32_t NS_BASE_VEL_Q8 = 640;
 
 // ---- Pure-Integer Helpers (Zero FPU, Zero REM/DIV in Hot Loops) ----
-static inline int32_t nsWrapIdx(int32_t v, int32_t maxVal) {
+static inline int32_t nsWrapIndex(int32_t v, int32_t maxVal) {
   while (v < 0) v += maxVal;
   while (v >= maxVal) v -= maxVal;
   return v;
 }
 
-// Map an 8-bit value (0..255) linearly into [lo..hi]
-static inline int32_t nsScale(uint8_t v, int32_t lo, int32_t hi) {
-  return lo + (((int32_t)v * (hi - lo)) >> 8);
-}
-
-// Map 5-bit WLED custom3 slider (0..31) linearly into [lo..hi]
-static inline int32_t nsMapC3(int32_t lo, int32_t hi) {
-  return lo + (((int32_t)SEGMENT.custom3 * (hi - lo) + 15) / 31);
-}
-
 // Derive an 8-bit phase angle (0..255) from continuous timeQ8 at a given rate
-static inline uint8_t nsPhase(uint32_t timeQ8, uint32_t rate) {
+static inline uint8_t nsAngleFromTime(uint32_t timeQ8, uint32_t rate) {
   return (uint8_t)((timeQ8 * rate) >> 16);
-}
-
-// Expand 5-bit WLED custom3 slider (0..31) to full 8-bit range (0..255)
-static inline uint8_t nsC3ToU8(uint8_t c3) {
-  return (uint8_t)((c3 << 3) | (c3 >> 2));
 }
 
 
@@ -1677,23 +1662,24 @@ struct NsContext {
   int16_t* u;
   int16_t* v;
   uint8_t* scratch; // Aliases (u0, v0) in vel step & dyeTmp in dye step
-  int32_t  cols, rows, N;
-  int32_t  cx, cy;  // Panel center in Q8 pixels ((cols-1)/2 * 256)
-  int32_t  simW, simH, SN;
-  int32_t  minDim, dimScaleQ8, radScaleQ8;
+  int32_t  cols, rows, numPixels;
+  int32_t  centerX, centerY; // Panel center in Q8 pixels ((cols-1)/2 * 256)
+  int32_t  simW, simH, simCells;
+  int32_t  minDim, dimScaleQ8, radiusScaleQ8;
   int32_t  stepX_Q16, stepY_Q16;
   int32_t  velScaleX_Q8, velScaleY_Q8;
-  int32_t  dtQ8, velMagQ8, marginQ8, spanX, spanY;
-  int32_t  gy, gR;
-  uint8_t  dmode; // 0 = off, 1 = bright dye, 2 = blue-vs-red thermal
+  int32_t  dtQ8, baseVelQ8, marginQ8, spanX, spanY;
+  int32_t  gravityY, radialGravity; // Vertical buoyancy & radial gravity strength
+  uint8_t  densityMode; // 0 = off, 1 = bright dye, 2 = blue-vs-red thermal
   bool     walls;
   bool     drift;
   bool     wrap;
   bool     justReset;
 };
 
-static inline int32_t nsRad(const NsContext& ctx, int32_t baseQ8, int32_t lo, int32_t hi) {
-  return constrain((baseQ8 * ctx.radScaleQ8) >> 8, lo, hi);
+// Scale a Q8 brush radius to the current matrix size and clamp to [minRad..maxRad]
+static inline int32_t nsScaledRadius(const NsContext& ctx, int32_t baseQ8, int32_t minRad, int32_t maxRad) {
+  return constrain((baseQ8 * ctx.radiusScaleQ8) >> 8, minRad, maxRad);
 }
 
 static bool nsInit(NsContext& ctx, size_t stateSize, bool drift, bool wrap) {
@@ -1734,25 +1720,25 @@ static bool nsInit(NsContext& ctx, size_t stateSize, bool drift, bool wrap) {
   ctx.v       = ctx.u + SN;
   ctx.scratch = SEGENV.data + stateAligned + velBytes;
 
-  ctx.cols = W; ctx.rows = H; ctx.N = N;
-  ctx.cx   = (W - 1) << 7; ctx.cy = (H - 1) << 7;
-  ctx.simW = SW; ctx.simH = SH; ctx.SN = SN;
+  ctx.cols = W; ctx.rows = H; ctx.numPixels = N;
+  ctx.centerX   = (W - 1) << 7; ctx.centerY = (H - 1) << 7;
+  ctx.simW = SW; ctx.simH = SH; ctx.simCells = SN;
   ctx.minDim     = min(W, H);
   ctx.dimScaleQ8 = constrain((ctx.minDim << 8) / 32, 128, 2048);
-  ctx.radScaleQ8 = constrain(ctx.dimScaleQ8, 166, 2048);
+  ctx.radiusScaleQ8 = constrain(ctx.dimScaleQ8, 166, 2048);
 
   ctx.stepX_Q16    = (SW << 16) / W;
   ctx.stepY_Q16    = (SH << 16) / H;
   ctx.velScaleX_Q8 = (W << 8) / SW;
   ctx.velScaleY_Q8 = (H << 8) / SH;
 
-  ctx.velMagQ8 = (NS_BASE_VEL_Q8 * ctx.dimScaleQ8) >> 8;
+  ctx.baseVelQ8 = (NS_BASE_VEL_Q8 * ctx.dimScaleQ8) >> 8;
   ctx.marginQ8 = constrain(ctx.minDim * 23, 384, ctx.minDim << 6);
   ctx.spanX    = constrain(((W - 1) << 8) - (ctx.marginQ8 << 1), 256, 65000);
   ctx.spanY    = constrain(((H - 1) << 8) - (ctx.marginQ8 << 1), 256, 65000);
 
-  ctx.gy = 0; ctx.gR = 0;
-  ctx.dmode = 0;
+  ctx.gravityY = 0; ctx.radialGravity = 0;
+  ctx.densityMode = 0;
   ctx.wrap  = wrap;
   ctx.walls = SEGMENT.check1 && !wrap;
   ctx.drift = drift;
@@ -1761,7 +1747,7 @@ static bool nsInit(NsContext& ctx, size_t stateSize, bool drift, bool wrap) {
 }
 
 // Quadratic time-dilation curve (dtQ8 = 10..128, ~13x range)
-static int32_t nsStepSpeed(NsContext& ctx, NsBaseState* base, uint8_t sx) {
+static int32_t nsUpdateTimeStep(NsContext& ctx, NsBaseState* base, uint8_t sx) {
   int32_t s = sx;
   ctx.dtQ8 = 10 + (int32_t)(((uint32_t)s * s * 118) / 65025u);
   base->timeQ8 += (uint32_t)ctx.dtQ8;
@@ -1770,7 +1756,7 @@ static int32_t nsStepSpeed(NsContext& ctx, NsBaseState* base, uint8_t sx) {
   return ctx.dtQ8;
 }
 
-static inline int32_t nsSampleRho(int32_t lx, int32_t ly, uint8_t dm) {
+static inline int32_t nsSampleDyeDensity(int32_t lx, int32_t ly, uint8_t dm) {
   uint32_t c = SEGMENT.getPixelColorXY(lx, ly);
   int32_t r = R(c), g = G(c), b = B(c);
   if (dm == 1) {
@@ -1781,19 +1767,19 @@ static inline int32_t nsSampleRho(int32_t lx, int32_t ly, uint8_t dm) {
 }
 
 
-static inline int32_t nsDivRound(int32_t num, int32_t den) {
+static inline int32_t nsDivideRounded(int32_t num, int32_t den) {
   int32_t half = den >> 1;
   return (num >= 0) ? ((num + half) / den) : ((num - half) / den);
 }
 
-static inline int32_t nsWrapStep(int32_t v, int32_t maxVal) {
+static inline int32_t nsWrapNeighbor(int32_t v, int32_t maxVal) {
   return (v < 0) ? (v + maxVal) : ((v >= maxVal) ? (v - maxVal) : v);
 }
 
 // Pure-integer Q8 source injection (additive velocity for high-shear curls + color_blend dye)
-static void nsInjectQ8(const NsContext& ctx, int32_t gx8, int32_t gy8,
+static void nsInjectFluid(const NsContext& ctx, int32_t gx8, int32_t gy8,
                        int32_t vx8, int32_t vy8, uint32_t col,
-                       int32_t rad8, int32_t mix8) {
+                       int32_t brushRad, int32_t mix8) {
   int32_t simW = ctx.simW, simH = ctx.simH;
   int32_t cols = ctx.cols, rows = ctx.rows;
   bool wrap = ctx.wrap;
@@ -1801,7 +1787,7 @@ static void nsInjectQ8(const NsContext& ctx, int32_t gx8, int32_t gy8,
   int16_t* v = ctx.v;
 
   if (col & 0x00FFFFFFu) {
-    int32_t rRad8 = max<int32_t>(128, rad8);
+    int32_t rRad8 = max<int32_t>(128, brushRad);
     int32_t R2 = (rRad8 * rRad8) >> 8;
     int32_t scaledMix = constrain((mix8 * (96 + ctx.dtQ8)) >> 8, 12, 255);
     int32_t x0 = (gx8 - rRad8) >> 8;
@@ -1815,7 +1801,7 @@ static void nsInjectQ8(const NsContext& ctx, int32_t gx8, int32_t gy8,
     for (int32_t y = y0; y <= y1; y++) {
       int32_t dy8 = (y << 8) - gy8;
       int32_t dy2 = (dy8 * dy8) >> 8;
-      int32_t wy = wrap ? nsWrapIdx(y, rows) : y;
+      int32_t wy = wrap ? nsWrapIndex(y, rows) : y;
       for (int32_t x = x0; x <= x1; x++) {
         int32_t dx8 = (x << 8) - gx8;
         int32_t d2 = ((dx8 * dx8) >> 8) + dy2;
@@ -1823,7 +1809,7 @@ static void nsInjectQ8(const NsContext& ctx, int32_t gx8, int32_t gy8,
         int32_t f8 = ((R2 - d2) << 8) / R2;
         uint8_t m8 = (uint8_t)((f8 * scaledMix) >> 8);
         if (m8) {
-          int32_t wx = wrap ? nsWrapIdx(x, cols) : x;
+          int32_t wx = wrap ? nsWrapIndex(x, cols) : x;
           SEGMENT.setPixelColorXY((int)wx, (int)wy, color_blend(SEGMENT.getPixelColorXY(wx, wy), col, m8));
         }
       }
@@ -1838,7 +1824,7 @@ static void nsInjectQ8(const NsContext& ctx, int32_t gx8, int32_t gy8,
     int32_t addU = (vx8 * sx12) >> 12;
     int32_t addV = (vy8 * sy12) >> 12;
     int32_t minS12 = min(sx12, sy12);
-    int32_t R8 = constrain((rad8 * minS12) >> 12, 256, 2048);
+    int32_t R8 = constrain((brushRad * minS12) >> 12, 256, 2048);
     int32_t R2 = (R8 * R8) >> 8;
     int32_t i0 = (cx8 - R8) >> 8;
     int32_t i1 = (cx8 + R8 + 255) >> 8;
@@ -1851,14 +1837,14 @@ static void nsInjectQ8(const NsContext& ctx, int32_t gx8, int32_t gy8,
     for (int32_t j = j0; j <= j1; j++) {
       int32_t dy8 = (j << 8) - cy8;
       int32_t dy2 = (dy8 * dy8) >> 8;
-      int32_t wj = wrap ? nsWrapIdx(j, simH) : j;
+      int32_t wj = wrap ? nsWrapIndex(j, simH) : j;
       int32_t row = wj * simW;
       for (int32_t i = i0; i <= i1; i++) {
         int32_t dx8 = (i << 8) - cx8;
         int32_t d2 = ((dx8 * dx8) >> 8) + dy2;
         if (d2 >= R2) continue;
         int32_t f8 = ((R2 - d2) << 8) / R2;
-        int32_t wi = wrap ? nsWrapIdx(i, simW) : i;
+        int32_t wi = wrap ? nsWrapIndex(i, simW) : i;
         int32_t c = row + wi;
         u[c] = (int16_t)constrain(u[c] + ((addU * f8) >> 8), -NS_VMAX, NS_VMAX);
         v[c] = (int16_t)constrain(v[c] + ((addV * f8) >> 8), -NS_VMAX, NS_VMAX);
@@ -1867,7 +1853,7 @@ static void nsInjectQ8(const NsContext& ctx, int32_t gx8, int32_t gy8,
   }
 }
 
-static __attribute__((noinline)) void nsColClampEdges(int16_t* u, int16_t* v, int32_t simW, int32_t simH, bool isWall) {
+static __attribute__((noinline)) void nsClampBoundaryVelocity(int16_t* u, int16_t* v, int32_t simW, int32_t simH, bool isWall) {
   int32_t botRow = (simH - 1) * simW;
   for (int32_t x = 0; x < simW; x++) {
     if (isWall) {
@@ -1891,24 +1877,24 @@ static __attribute__((noinline)) void nsColClampEdges(int16_t* u, int16_t* v, in
   }
 }
 
-static __attribute__((noinline)) void nsColGsBorder(int16_t* p, const int16_t* div, int32_t simW, int32_t simH,
+static __attribute__((noinline)) void nsRelaxBorderPressure(int16_t* p, const int16_t* div, int32_t simW, int32_t simH,
                                                     bool wrap, bool walls, int32_t x, int32_t y) {
   int32_t row = y * simW;
   int32_t idx = row + x;
-  int32_t xm = wrap ? nsWrapStep(x - 1, simW) : (x - 1);
-  int32_t xp = wrap ? nsWrapStep(x + 1, simW) : (x + 1);
-  int32_t ym = wrap ? nsWrapStep(y - 1, simH) : (y - 1);
-  int32_t yp = wrap ? nsWrapStep(y + 1, simH) : (y + 1);
+  int32_t xm = wrap ? nsWrapNeighbor(x - 1, simW) : (x - 1);
+  int32_t xp = wrap ? nsWrapNeighbor(x + 1, simW) : (x + 1);
+  int32_t ym = wrap ? nsWrapNeighbor(y - 1, simH) : (y - 1);
+  int32_t yp = wrap ? nsWrapNeighbor(y + 1, simH) : (y + 1);
   int32_t pSum = 0, count = 0;
   if (xm >= 0)   { pSum += p[row + xm]; count++; } else if (!walls) { count++; }
   if (xp < simW) { pSum += p[row + xp]; count++; } else if (!walls) { count++; }
   if (ym >= 0)   { pSum += p[ym * simW + x]; count++; } else if (!walls) { count++; }
   if (yp < simH) { pSum += p[yp * simW + x]; count++; } else if (!walls) { count++; }
   if (count == 4) p[idx] = (int16_t)constrain((div[idx] + pSum + 2) >> 2, -8192, 8192);
-  else if (count > 0) p[idx] = (int16_t)constrain(nsDivRound(div[idx] + pSum, count), -8192, 8192);
+  else if (count > 0) p[idx] = (int16_t)constrain(nsDivideRounded(div[idx] + pSum, count), -8192, 8192);
 }
 
-static __attribute__((noinline)) WLED_O2_ATTR void nsColAdvectDye(const NsContext& ctx, uint8_t fadeDec) {
+static __attribute__((noinline)) WLED_O2_ATTR void nsAdvectDye(const NsContext& ctx, uint8_t fadeDec) {
   int32_t cols = ctx.cols, rows = ctx.rows;
   int32_t simW = ctx.simW, simH = ctx.simH;
   bool wrap = ctx.wrap, walls = ctx.walls, open = !wrap && !walls;
@@ -1967,8 +1953,8 @@ static __attribute__((noinline)) WLED_O2_ATTR void nsColAdvectDye(const NsContex
       } else {
         int32_t x0, y0, x1, y1;
         if (wrap) {
-          bx = nsWrapIdx(bx, ledWrapModX);
-          by = nsWrapIdx(by, ledWrapModY);
+          bx = nsWrapIndex(bx, ledWrapModX);
+          by = nsWrapIndex(by, ledWrapModY);
           x0 = bx >> 8; y0 = by >> 8;
           x1 = (x0 + 1 >= cols) ? 0 : (x0 + 1);
           y1 = (y0 + 1 >= rows) ? 0 : (y0 + 1);
@@ -2006,9 +1992,9 @@ static __attribute__((noinline)) WLED_O2_ATTR void nsColAdvectDye(const NsContex
   }
 }
 
-static void nsStepSolver(NsContext& ctx, NsBaseState* base, uint8_t c1, uint8_t c2) {
+static void nsStepFluid(NsContext& ctx, NsBaseState* base, uint8_t viscosity, uint8_t fade) {
   int32_t cols = ctx.cols, rows = ctx.rows;
-  int32_t simW = ctx.simW, simH = ctx.simH, simCells = ctx.SN;
+  int32_t simW = ctx.simW, simH = ctx.simH, simCells = ctx.simCells;
   bool wrap = ctx.wrap, walls = ctx.walls, open = !wrap && !walls;
   int32_t dtQ8 = ctx.dtQ8;
   int16_t* u = ctx.u;
@@ -2021,24 +2007,24 @@ static void nsStepSolver(NsContext& ctx, NsBaseState* base, uint8_t c1, uint8_t 
   uint8_t* dyeTmp = ctx.scratch;
 
   // 0. Optional buoyancy / radial gravity (used by Thermal Rift, Vortex Reactor, Rayleigh, Lava)
-  if (ctx.dmode != 0 && (ctx.gy != 0 || ctx.gR != 0)) {
+  if (ctx.densityMode != 0 && (ctx.gravityY != 0 || ctx.radialGravity != 0)) {
     int32_t rsum = 0;
     for (int32_t y = 0; y < simH; y++) {
       int32_t ly = constrain(((y * 2 + 1) * ctx.velScaleY_Q8) >> 9, 0, rows - 1);
       int32_t row = y * simW;
       for (int32_t x = 0; x < simW; x++) {
         int32_t lx = constrain(((x * 2 + 1) * ctx.velScaleX_Q8) >> 9, 0, cols - 1);
-        int32_t rho = nsSampleRho(lx, ly, ctx.dmode);
+        int32_t rho = nsSampleDyeDensity(lx, ly, ctx.densityMode);
         rsum += rho;
         int32_t dd = rho - base->rhoMean;
-        int32_t ax = 0, ay = ctx.gy;
-        if (ctx.gR) {
+        int32_t ax = 0, ay = ctx.gravityY;
+        if (ctx.radialGravity) {
           int32_t rx = 2 * x + 1 - simW;
           int32_t ry = 2 * y + 1 - simH;
           int32_t aX = abs(rx), aY = abs(ry);
           int32_t mag = (aX > aY ? aX + (aY >> 1) : aY + (aX >> 1)) + 1;
-          ax += (-rx * ctx.gR) / mag;
-          ay += (-ry * ctx.gR) / mag;
+          ax += (-rx * ctx.radialGravity) / mag;
+          ay += (-ry * ctx.radialGravity) / mag;
         }
         int32_t idx = row + x;
         if (ax) u[idx] = (int16_t)constrain(u[idx] + ((dd * ax * dtQ8 + 65536) >> 17), -NS_VMAX, NS_VMAX);
@@ -2065,8 +2051,8 @@ static void nsStepSolver(NsContext& ctx, NsBaseState* base, uint8_t c1, uint8_t 
         int32_t dPsiDy = ((-s1 * s2) >> 7) + (c3s >> 1);
         int32_t dPsiDx = (( c1s * c2s) >> 7) + (c3s >> 1);
         int32_t idx = row + x;
-        u[idx] = (int16_t)constrain(u[idx] + nsDivRound((dPsiDy * dtQ8) >> 8, 24), -NS_VMAX, NS_VMAX);
-        v[idx] = (int16_t)constrain(v[idx] - nsDivRound((dPsiDx * dtQ8) >> 8, 24), -NS_VMAX, NS_VMAX);
+        u[idx] = (int16_t)constrain(u[idx] + nsDivideRounded((dPsiDy * dtQ8) >> 8, 24), -NS_VMAX, NS_VMAX);
+        v[idx] = (int16_t)constrain(v[idx] - nsDivideRounded((dPsiDx * dtQ8) >> 8, 24), -NS_VMAX, NS_VMAX);
       }
     }
   }
@@ -2087,8 +2073,8 @@ static void nsStepSolver(NsContext& ctx, NsBaseState* base, uint8_t c1, uint8_t 
       int32_t syQ8 = (y << 8) - ((v0[idx] * dtQ8) >> 8);
       int32_t x0, y0, x1, y1;
       if (wrap) {
-        sxQ8 = nsWrapIdx(sxQ8, wrapModX);
-        syQ8 = nsWrapIdx(syQ8, wrapModY);
+        sxQ8 = nsWrapIndex(sxQ8, wrapModX);
+        syQ8 = nsWrapIndex(syQ8, wrapModY);
         x0 = sxQ8 >> 8; y0 = syQ8 >> 8;
         x1 = (x0 + 1 >= simW) ? 0 : (x0 + 1);
         y1 = (y0 + 1 >= simH) ? 0 : (y0 + 1);
@@ -2109,16 +2095,16 @@ static void nsStepSolver(NsContext& ctx, NsBaseState* base, uint8_t c1, uint8_t 
     }
   }
 
-  // 3. Viscosity / Vorticity Confinement (c1)
-  if (c1 < 64) {
-    int32_t vortEps = (((64 - c1) * 104) >> 6) * dtQ8 >> 8;
+  // 3. Viscosity / Vorticity Confinement (viscosity)
+  if (viscosity < 64) {
+    int32_t vortEps = (((64 - viscosity) * 104) >> 6) * dtQ8 >> 8;
     for (int32_t y = 0; y < simH; y++) {
-      int32_t ym = wrap ? nsWrapStep(y - 1, simH) : ((y > 0) ? y - 1 : 0);
-      int32_t yp = wrap ? nsWrapStep(y + 1, simH) : ((y + 1 < simH) ? y + 1 : simH - 1);
+      int32_t ym = wrap ? nsWrapNeighbor(y - 1, simH) : ((y > 0) ? y - 1 : 0);
+      int32_t yp = wrap ? nsWrapNeighbor(y + 1, simH) : ((y + 1 < simH) ? y + 1 : simH - 1);
       int32_t row = y * simW;
       for (int32_t x = 0; x < simW; x++) {
-        int32_t xm = wrap ? nsWrapStep(x - 1, simW) : ((x > 0) ? x - 1 : 0);
-        int32_t xp = wrap ? nsWrapStep(x + 1, simW) : ((x + 1 < simW) ? x + 1 : simW - 1);
+        int32_t xm = wrap ? nsWrapNeighbor(x - 1, simW) : ((x > 0) ? x - 1 : 0);
+        int32_t xp = wrap ? nsWrapNeighbor(x + 1, simW) : ((x + 1 < simW) ? x + 1 : simW - 1);
         int32_t dvdx = v[row + xp] - v[row + xm];
         int32_t dudy = u[yp * simW + x] - u[ym * simW + x];
         curl[row + x] = (int16_t)constrain((dvdx - dudy + 1) >> 1, -2048, 2048);
@@ -2126,36 +2112,36 @@ static void nsStepSolver(NsContext& ctx, NsBaseState* base, uint8_t c1, uint8_t 
     }
     for (int32_t y = 0; y < simH; y++) {
       if (!wrap && (y == 0 || y == simH - 1)) continue;
-      int32_t ym = wrap ? nsWrapStep(y - 1, simH) : (y - 1);
-      int32_t yp = wrap ? nsWrapStep(y + 1, simH) : (y + 1);
+      int32_t ym = wrap ? nsWrapNeighbor(y - 1, simH) : (y - 1);
+      int32_t yp = wrap ? nsWrapNeighbor(y + 1, simH) : (y + 1);
       int32_t row = y * simW;
       for (int32_t x = 0; x < simW; x++) {
         if (!wrap && (x == 0 || x == simW - 1)) continue;
-        int32_t xm = wrap ? nsWrapStep(x - 1, simW) : (x - 1);
-        int32_t xp = wrap ? nsWrapStep(x + 1, simW) : (x + 1);
+        int32_t xm = wrap ? nsWrapNeighbor(x - 1, simW) : (x - 1);
+        int32_t xp = wrap ? nsWrapNeighbor(x + 1, simW) : (x + 1);
         int32_t idx = row + x;
         int32_t nx = abs(curl[row + xp]) - abs(curl[row + xm]);
         int32_t ny = abs(curl[yp * simW + x]) - abs(curl[ym * simW + x]);
         int32_t ax = abs(nx), ay = abs(ny);
         int32_t mag = ((ax > ay) ? (ax + (ay >> 1)) : (ay + (ax >> 1))) + 8;
         int32_t w = constrain(curl[idx], -512, 512);
-        u[idx] = (int16_t)constrain(u[idx] + nsDivRound( ny * w * vortEps, mag * 64), -NS_VMAX, NS_VMAX);
-        v[idx] = (int16_t)constrain(v[idx] + nsDivRound(-nx * w * vortEps, mag * 64), -NS_VMAX, NS_VMAX);
+        u[idx] = (int16_t)constrain(u[idx] + nsDivideRounded( ny * w * vortEps, mag * 64), -NS_VMAX, NS_VMAX);
+        v[idx] = (int16_t)constrain(v[idx] + nsDivideRounded(-nx * w * vortEps, mag * 64), -NS_VMAX, NS_VMAX);
       }
     }
-  } else if (c1 > 64) {
-    int32_t vLevel = c1 - 64;
+  } else if (viscosity > 64) {
+    int32_t vLevel = viscosity - 64;
     int32_t diffC  = (((vLevel * 56) / 191) * dtQ8) >> 8;
     int32_t dragC  = (((vLevel * 38) / 191) * dtQ8) >> 8;
     memcpy(u0, u, (size_t)simCells * sizeof(int16_t));
     memcpy(v0, v, (size_t)simCells * sizeof(int16_t));
     for (int32_t y = 0; y < simH; y++) {
-      int32_t ym = wrap ? nsWrapStep(y - 1, simH) : ((y > 0) ? y - 1 : 0);
-      int32_t yp = wrap ? nsWrapStep(y + 1, simH) : ((y + 1 < simH) ? y + 1 : simH - 1);
+      int32_t ym = wrap ? nsWrapNeighbor(y - 1, simH) : ((y > 0) ? y - 1 : 0);
+      int32_t yp = wrap ? nsWrapNeighbor(y + 1, simH) : ((y + 1 < simH) ? y + 1 : simH - 1);
       int32_t row = y * simW;
       for (int32_t x = 0; x < simW; x++) {
-        int32_t xm = wrap ? nsWrapStep(x - 1, simW) : ((x > 0) ? x - 1 : 0);
-        int32_t xp = wrap ? nsWrapStep(x + 1, simW) : ((x + 1 < simW) ? x + 1 : simW - 1);
+        int32_t xm = wrap ? nsWrapNeighbor(x - 1, simW) : ((x > 0) ? x - 1 : 0);
+        int32_t xp = wrap ? nsWrapNeighbor(x + 1, simW) : ((x + 1 < simW) ? x + 1 : simW - 1);
         int32_t idx = row + x;
         int32_t lapU = u0[row + xm] + u0[row + xp] + u0[ym * simW + x] + u0[yp * simW + x] - (u0[idx] << 2);
         int32_t lapV = v0[row + xm] + v0[row + xp] + v0[ym * simW + x] + v0[yp * simW + x] - (v0[idx] << 2);
@@ -2169,7 +2155,7 @@ static void nsStepSolver(NsContext& ctx, NsBaseState* base, uint8_t c1, uint8_t 
     }
   }
 
-  if (open) nsColClampEdges(u, v, simW, simH, false);
+  if (open) nsClampBoundaryVelocity(u, v, simW, simH, false);
 
   // 4. Divergence & NS_ITERS Gauss-Seidel pressure projection
   memset(p, 0, (size_t)simCells * sizeof(int16_t));
@@ -2179,10 +2165,10 @@ static void nsStepSolver(NsContext& ctx, NsBaseState* base, uint8_t c1, uint8_t 
     int32_t row = y * simW;
     for (int32_t x = 0; x < simW; x++) {
       int32_t idx = row + x;
-      int32_t xm = wrap ? nsWrapStep(x - 1, simW) : (x - 1);
-      int32_t xp = wrap ? nsWrapStep(x + 1, simW) : (x + 1);
-      int32_t ym = wrap ? nsWrapStep(y - 1, simH) : (y - 1);
-      int32_t yp = wrap ? nsWrapStep(y + 1, simH) : (y + 1);
+      int32_t xm = wrap ? nsWrapNeighbor(x - 1, simW) : (x - 1);
+      int32_t xp = wrap ? nsWrapNeighbor(x + 1, simW) : (x + 1);
+      int32_t ym = wrap ? nsWrapNeighbor(y - 1, simH) : (y - 1);
+      int32_t yp = wrap ? nsWrapNeighbor(y + 1, simH) : (y + 1);
       int32_t uL = (xm < 0)     ? (walls ? -u[idx] : u[idx]) : u[row + xm];
       int32_t uR = (xp >= simW) ? (walls ? -u[idx] : u[idx]) : u[row + xp];
       int32_t vT = (ym < 0)     ? (walls ? -v[idx] : v[idx]) : v[ym * simW + x];
@@ -2206,12 +2192,12 @@ static void nsStepSolver(NsContext& ctx, NsBaseState* base, uint8_t c1, uint8_t 
     }
     int32_t bxStart = rev ? (simW - 1) : 0, bxEnd = rev ? -1 : simW;
     for (int32_t x = bxStart; x != bxEnd; x += xStep) {
-      nsColGsBorder(p, div, simW, simH, wrap, walls, x, 0);
-      nsColGsBorder(p, div, simW, simH, wrap, walls, x, simH - 1);
+      nsRelaxBorderPressure(p, div, simW, simH, wrap, walls, x, 0);
+      nsRelaxBorderPressure(p, div, simW, simH, wrap, walls, x, simH - 1);
     }
     for (int32_t y = yStart; y != yEnd; y += yStep) {
-      nsColGsBorder(p, div, simW, simH, wrap, walls, 0, y);
-      nsColGsBorder(p, div, simW, simH, wrap, walls, simW - 1, y);
+      nsRelaxBorderPressure(p, div, simW, simH, wrap, walls, 0, y);
+      nsRelaxBorderPressure(p, div, simW, simH, wrap, walls, simW - 1, y);
     }
   }
 
@@ -2219,10 +2205,10 @@ static void nsStepSolver(NsContext& ctx, NsBaseState* base, uint8_t c1, uint8_t 
     int32_t row = y * simW;
     for (int32_t x = 0; x < simW; x++) {
       int32_t idx = row + x;
-      int32_t xm = wrap ? nsWrapStep(x - 1, simW) : (x - 1);
-      int32_t xp = wrap ? nsWrapStep(x + 1, simW) : (x + 1);
-      int32_t ym = wrap ? nsWrapStep(y - 1, simH) : (y - 1);
-      int32_t yp = wrap ? nsWrapStep(y + 1, simH) : (y + 1);
+      int32_t xm = wrap ? nsWrapNeighbor(x - 1, simW) : (x - 1);
+      int32_t xp = wrap ? nsWrapNeighbor(x + 1, simW) : (x + 1);
+      int32_t ym = wrap ? nsWrapNeighbor(y - 1, simH) : (y - 1);
+      int32_t yp = wrap ? nsWrapNeighbor(y + 1, simH) : (y + 1);
       int32_t pSelf = p[idx];
       int32_t pL = (xm < 0)     ? (walls ? pSelf : 0) : p[row + xm];
       int32_t pR = (xp >= simW) ? (walls ? pSelf : 0) : p[row + xp];
@@ -2233,14 +2219,14 @@ static void nsStepSolver(NsContext& ctx, NsBaseState* base, uint8_t c1, uint8_t 
     }
   }
 
-  if (walls || open) nsColClampEdges(u, v, simW, simH, walls);
+  if (walls || open) nsClampBoundaryVelocity(u, v, simW, simH, walls);
 
   // 5. Integer Bresenham fade & Fast Single-Pass SWAR RGB Advection (-O2 hot loop)
   uint8_t fadeDec = 0;
-  if (c2 > 0) {
-    uint32_t rawFade = (((uint32_t)c2 * c2) >> 4) + (uint32_t)c2;
-  //  if (c2 > 128) {                                      // extra fade authority in upper half of slider without affecting c2 <= 128
-  //    uint32_t hi = (uint32_t)(c2 - 128);
+  if (fade > 0) {
+    uint32_t rawFade = (((uint32_t)fade * fade) >> 4) + (uint32_t)fade;
+  //  if (fade > 128) {                                      // extra fade authority in upper half of slider without affecting fade <= 128
+  //    uint32_t hi = (uint32_t)(fade - 128);
   //    rawFade += hi * hi;
   //  }
     uint16_t fadeStep = (uint16_t)((rawFade * (uint32_t)dtQ8) >> 8);
@@ -2252,7 +2238,7 @@ static void nsStepSolver(NsContext& ctx, NsBaseState* base, uint8_t c1, uint8_t 
     }
   }
 
-  nsColAdvectDye(ctx, fadeDec);
+  nsAdvectDye(ctx, fadeDec);
 
   // Mirror 1-pixel outer border in walls mode so low-speed edges never starve
   if (walls) {
@@ -2283,43 +2269,43 @@ static void nsStepSolver(NsContext& ctx, NsBaseState* base, uint8_t c1, uint8_t 
 
 struct BiolumState {
   NsBaseState base;
-  uint16_t sx[28], sy[28];
-  uint8_t  sp[28];
+  uint16_t sparkX[28], sparkY[28];
+  uint8_t  sparkPal[28];
 };
 
 static void nsStepSparks(const NsContext& ctx, BiolumState* st, uint8_t custom3, int32_t dtQ8) {
-  int32_t numSparks = constrain(nsMapC3(1, 28), 1, 28);
-  int32_t sparkRad8 = constrain(nsRad(ctx, 640, 256, 1600) >> 1, 210, 760);
+  int32_t numSparks = constrain(map(custom3, 0, 31, 1, 28), 1, 28);
+  int32_t sparkRad8 = constrain(nsScaledRadius(ctx, 640, 256, 1600) >> 1, 210, 760);
   int32_t maxX8 = (ctx.cols - 1) << 8, maxY8 = (ctx.rows - 1) << 8;
   int32_t modX = ctx.cols << 8, modY = ctx.rows << 8;
-  uint8_t basePal = (uint8_t)(st->base.colorPhaseQ8 >> 8);
+  uint8_t palOffset = (uint8_t)(st->base.colorPhaseQ8 >> 8);
 
   for (int32_t i = 0; i < numSparks; i++) {
-    int32_t sx = constrain(((int32_t)st->sx[i] * ctx.stepX_Q16) >> 24, 0, ctx.simW - 1);
-    int32_t sy = constrain(((int32_t)st->sy[i] * ctx.stepY_Q16) >> 24, 0, ctx.simH - 1);
+    int32_t sx = constrain(((int32_t)st->sparkX[i] * ctx.stepX_Q16) >> 24, 0, ctx.simW - 1);
+    int32_t sy = constrain(((int32_t)st->sparkY[i] * ctx.stepY_Q16) >> 24, 0, ctx.simH - 1);
     int32_t idx = sy * ctx.simW + sx;
     int32_t vx8 = (((ctx.u[idx] * ctx.velScaleX_Q8) >> 8) * 320) >> 8;
     int32_t vy8 = (((ctx.v[idx] * ctx.velScaleY_Q8) >> 8) * 320) >> 8;
-    int32_t nx = (int32_t)st->sx[i] + ((vx8 * dtQ8) >> 8);
-    int32_t ny = (int32_t)st->sy[i] + ((vy8 * dtQ8) >> 8);
+    int32_t nx = (int32_t)st->sparkX[i] + ((vx8 * dtQ8) >> 8);
+    int32_t ny = (int32_t)st->sparkY[i] + ((vy8 * dtQ8) >> 8);
     bool stalled = (abs(vx8) + abs(vy8) < 12) && (hw_random8() < 10);
 
     if (ctx.wrap && !stalled) {
-      nx = nsWrapIdx(nx, modX);
-      ny = nsWrapIdx(ny, modY);
+      nx = nsWrapIndex(nx, modX);
+      ny = nsWrapIndex(ny, modY);
     } else if (stalled || nx < 256 || nx >= maxX8 || ny < 256 || ny >= maxY8) {
       nx = ctx.marginQ8 + ((hw_random8() * ctx.spanX) >> 8);
       ny = ctx.marginQ8 + ((hw_random8() * ctx.spanY) >> 8);
-      st->sp[i] = (uint8_t)(basePal + hw_random8(180));
+      st->sparkPal[i] = (uint8_t)(palOffset + hw_random8(180));
     }
-    st->sx[i] = (uint16_t)nx;
-    st->sy[i] = (uint16_t)ny;
-    uint32_t col = SEGMENT.color_from_palette((uint8_t)(st->sp[i] + basePal), false, PALETTE_SOLID_WRAP, 0);
-    nsInjectQ8(ctx, nx, ny, 0, 0, col, sparkRad8, 220);
+    st->sparkX[i] = (uint16_t)nx;
+    st->sparkY[i] = (uint16_t)ny;
+    uint32_t col = SEGMENT.color_from_palette((uint8_t)(st->sparkPal[i] + palOffset), false, PALETTE_SOLID_WRAP, 0);
+    nsInjectFluid(ctx, nx, ny, 0, 0, col, sparkRad8, 220);
   }
 }
 
-static void nsApplyCurlGlow(const NsContext& ctx, uint8_t basePal, uint8_t intensity, int32_t dtQ8) {
+static void nsApplyCurlGlow(const NsContext& ctx, uint8_t palOffset, uint8_t intensity, int32_t dtQ8) {
   int32_t sens = 6 + ((intensity * 36) >> 8);
   constexpr int32_t curlThresh = 64;
   for (int32_t sy = 1; sy < ctx.simH - 1; sy++) {
@@ -2334,7 +2320,7 @@ static void nsApplyCurlGlow(const NsContext& ctx, uint8_t basePal, uint8_t inten
       if (mag <= curlThresh) continue;
       int32_t glow = constrain(((((mag - curlThresh) * sens) >> 8) * dtQ8) >> 8, 0, 165);
       if (!glow) continue;
-      uint32_t col = SEGMENT.color_from_palette((uint8_t)(basePal + (mag >> 2)), false, PALETTE_SOLID_WRAP, 0);
+      uint32_t col = SEGMENT.color_from_palette((uint8_t)(palOffset + (mag >> 2)), false, PALETTE_SOLID_WRAP, 0);
       int32_t x0 = (sx * ctx.cols) / ctx.simW;
       int32_t x1 = max(x0 + 1, ((sx + 1) * ctx.cols) / ctx.simW);
       for (int32_t y = y0; y < y1 && y < ctx.rows; y++) {
@@ -2424,16 +2410,16 @@ static void mode_2D_navier_ink(void) {
   NsContext ctx;
   if (!nsInit(ctx, sizeof(NsBaseState), SEGMENT.check2, SEGMENT.check3)) FX_FALLBACK_STATIC; // check2=Drift, check3=Wrap
   NsBaseState* st = reinterpret_cast<NsBaseState*>(SEGENV.data);
-  nsStepSpeed(ctx, st, SEGMENT.speed);
+  nsUpdateTimeStep(ctx, st, SEGMENT.speed);
 
-  int32_t maxF    = constrain(ctx.cols >> 2, 1, 32);       // at most 1 flame per 4 columns, capped at 32
-  int32_t numF    = nsMapC3(1, maxF);                    // Flames slider -> 1..maxF
-  int32_t spacing = (ctx.cols << 8) / numF;              // Q8 pixel spacing between flame centers
-  int32_t yInk    = (ctx.rows - 1) << 8;                 // bottom-row dye nozzle Y (Q8)
-  int32_t yVel    = yInk - ((ctx.rows << 8) / ctx.simH); // velocity nozzle Y, 1 sim-cell above bottom
-  int32_t rad8    = nsRad(ctx, 460, 224, 1400);
+  int32_t maxFlames    = constrain(ctx.cols >> 2, 1, 32);       // at most 1 flame per 4 columns, capped at 32
+  int32_t numFlames    = map(SEGMENT.custom3, 0, 31, 1, maxFlames);                    // Flames slider -> 1..maxFlames
+  int32_t spacing = (ctx.cols << 8) / numFlames;              // Q8 pixel spacing between flame centers
+  int32_t dyeY    = (ctx.rows - 1) << 8;                 // bottom-row dye nozzle Y (Q8)
+  int32_t velY    = dyeY - ((ctx.rows << 8) / ctx.simH); // velocity nozzle Y, 1 sim-cell above bottom
+  int32_t brushRad    = nsScaledRadius(ctx, 460, 224, 1400);
   int32_t maxX    = (ctx.cols - 1) << 8;
-  uint8_t basePal = (uint8_t)(st->colorPhaseQ8 >> 8);
+  uint8_t palOffset = (uint8_t)(st->colorPhaseQ8 >> 8);
 
   uint16_t tPulse = (uint16_t)(st->timeQ8 << 1);         // surge pulse time
   uint16_t tSway  = (uint16_t)(st->timeQ8);              // angular sway time
@@ -2441,7 +2427,7 @@ static void mode_2D_navier_ink(void) {
   int32_t  gxPos[32];
   uint8_t  pulse[32];
 
-  for (int32_t i = 0; i < numF; i++) {
+  for (int32_t i = 0; i < numFlames; i++) {
     uint16_t seed  = (uint16_t)(i * 731);                // uncorrelated Perlin X slice per flame
     uint8_t  p     = perlin8(seed, tPulse);              // smooth random flame surge (0..255)
     int32_t  nSway = (int32_t)perlin8((uint16_t)(seed + 200), tSway) - 128;
@@ -2451,16 +2437,16 @@ static void mode_2D_navier_ink(void) {
     gxPos[i] = gx;
     pulse[i] = p;
 
-    int32_t vy = (nsScale(p, 100, 440) * ctx.velMagQ8) >> 8; // surging upward jet speed
+    int32_t vy = (map(p, 0, 255, 100, 440) * ctx.baseVelQ8) >> 8; // surging upward jet speed
     int32_t vx = (nSway * vy) >> 8;                          // smooth random angular sway
-    nsInjectQ8(ctx, gx, yVel, vx, -vy, 0, rad8, 180);        // inject velocity only (col=0)
+    nsInjectFluid(ctx, gx, velY, vx, -vy, 0, brushRad, 180);        // inject velocity only (col=0)
   }
-  nsStepSolver(ctx, st, SEGMENT.custom1, SEGMENT.custom2);
+  nsStepFluid(ctx, st, SEGMENT.custom1, SEGMENT.custom2);
   // Inject flame base dye after advection so fast upward jets never tear black gaps into the nozzle rows
-  for (int32_t i = 0; i < numF; i++) {
-    int32_t mix = constrain((SEGMENT.intensity >> 2) + ((pulse[i] * nsScale(SEGMENT.intensity, 32, 160)) >> 8), 5, 300);
-    uint32_t col = SEGMENT.color_from_palette((uint8_t)(basePal + i * 36), false, PALETTE_SOLID_WRAP, 0);
-    nsInjectQ8(ctx, gxPos[i], yInk, 0, 0, col, rad8, mix); // inject color only at same jittered X
+  for (int32_t i = 0; i < numFlames; i++) {
+    int32_t mix = constrain((SEGMENT.intensity >> 2) + ((pulse[i] * map(SEGMENT.intensity, 0, 255, 32, 160)) >> 8), 5, 300);
+    uint32_t col = SEGMENT.color_from_palette((uint8_t)(palOffset + i * 36), false, PALETTE_SOLID_WRAP, 0);
+    nsInjectFluid(ctx, gxPos[i], dyeY, 0, 0, col, brushRad, mix); // inject color only at same jittered X
   }
 }
 static const char _data_FX_MODE_NS_NAVIER_INK[] PROGMEM =
@@ -2473,33 +2459,33 @@ static void mode_2D_biolum_wake(void) {
   BiolumState* st = reinterpret_cast<BiolumState*>(SEGENV.data);
   if (ctx.justReset) {
     for (int32_t i = 0; i < 28; i++) {
-      st->sx[i] = (uint16_t)(ctx.marginQ8 + ((hw_random8() * ctx.spanX) >> 8)); // random spark X (Q8)
-      st->sy[i] = (uint16_t)(ctx.marginQ8 + ((hw_random8() * ctx.spanY) >> 8)); // random spark Y (Q8)
-      st->sp[i] = (uint8_t)(i * 9);                      // staggered spark palette offset
+      st->sparkX[i] = (uint16_t)(ctx.marginQ8 + ((hw_random8() * ctx.spanX) >> 8)); // random spark X (Q8)
+      st->sparkY[i] = (uint16_t)(ctx.marginQ8 + ((hw_random8() * ctx.spanY) >> 8)); // random spark Y (Q8)
+      st->sparkPal[i] = (uint8_t)(i * 9);                      // staggered spark palette offset
     }
   }
-  int32_t dtQ8 = nsStepSpeed(ctx, &st->base, SEGMENT.speed);
+  int32_t dtQ8 = nsUpdateTimeStep(ctx, &st->base, SEGMENT.speed);
   uint32_t t = st->base.timeQ8;
-  uint8_t a1 = nsPhase(t, 1250), a2 = (uint8_t)(73 - nsPhase(t, 964)); // CW & CCW swimmer orbit phases
-  uint8_t m1 = nsPhase(t, 412),  m2 = (uint8_t)(-nsPhase(t, 395));     // Lissajous amplitude modulation phases
+  uint8_t a1 = nsAngleFromTime(t, 1250), a2 = (uint8_t)(73 - nsAngleFromTime(t, 964)); // CW & CCW swimmer orbit phases
+  uint8_t m1 = nsAngleFromTime(t, 412),  m2 = (uint8_t)(-nsAngleFromTime(t, 395));     // Lissajous amplitude modulation phases
 
   int32_t r1x = (ctx.cols * 77) >> 7, r1y = (ctx.rows * 77) >> 7; // swimmer 1 orbit radii (~30% of panel, Q1)
   int32_t r2x = (ctx.cols * 72) >> 7, r2y = (ctx.rows * 72) >> 7; // swimmer 2 orbit radii (~28% of panel, Q1)
-  int32_t vM  = (ctx.velMagQ8 * 440) >> 8;               // swimmer thrust magnitude
-  int32_t rad = (nsRad(ctx, 640, 256, 1600) * 9) >> 3;   // wake brush radius (Q8)
+  int32_t jetSpeed  = (ctx.baseVelQ8 * 440) >> 8;               // swimmer thrust magnitude
+  int32_t rad = (nsScaledRadius(ctx, 640, 256, 1600) * 9) >> 3;   // wake brush radius (Q8)
 
   // Lissajous swimmer positions in Q8 pixels
-  int32_t x1 = ctx.cx + ((((cos8_t(a1) - 128) * (cos8_t(m1) - 128)) >> 7) * r1x);
-  int32_t y1 = ctx.cy + (sin8_t(a1) - 128) * r1y;
-  int32_t x2 = ctx.cx + (cos8_t(a2) - 128) * r2x;
-  int32_t y2 = ctx.cy + ((((sin8_t(a2) - 128) * (sin8_t(m2) - 128)) >> 7) * r2y);
+  int32_t x1 = ctx.centerX + ((((cos8_t(a1) - 128) * (cos8_t(m1) - 128)) >> 7) * r1x);
+  int32_t y1 = ctx.centerY + (sin8_t(a1) - 128) * r1y;
+  int32_t x2 = ctx.centerX + (cos8_t(a2) - 128) * r2x;
+  int32_t y2 = ctx.centerY + ((((sin8_t(a2) - 128) * (sin8_t(m2) - 128)) >> 7) * r2y);
 
   // Push fluid tangentially along each swimmer's path (col=0); curl glow lights the wake
-  nsInjectQ8(ctx, x1, y1, (-(sin8_t(a1) - 128) * vM) >> 7, ( (cos8_t(a1) - 128) * vM) >> 7, 0, rad, 180);
-  nsInjectQ8(ctx, x2, y2, ( (sin8_t(a2) - 128) * vM) >> 7, (-(cos8_t(a2) - 128) * vM) >> 7, 0, rad, 180);
+  nsInjectFluid(ctx, x1, y1, (-(sin8_t(a1) - 128) * jetSpeed) >> 7, ( (cos8_t(a1) - 128) * jetSpeed) >> 7, 0, rad, 180);
+  nsInjectFluid(ctx, x2, y2, ( (sin8_t(a2) - 128) * jetSpeed) >> 7, (-(cos8_t(a2) - 128) * jetSpeed) >> 7, 0, rad, 180);
 
   if (SEGMENT.check2) nsStepSparks(ctx, st, SEGMENT.custom3, dtQ8); // check2=Sparks, custom3=spark count
-  nsStepSolver(ctx, &st->base, SEGMENT.custom1, SEGMENT.custom2);
+  nsStepFluid(ctx, &st->base, SEGMENT.custom1, SEGMENT.custom2);
   if (SEGMENT.intensity) nsApplyCurlGlow(ctx, (uint8_t)(st->base.colorPhaseQ8 >> 8), SEGMENT.intensity, dtQ8); // intensity=Wake Glow
 }
 static const char _data_FX_MODE_NS_BIOLUM_WAKE[] PROGMEM =
@@ -2510,34 +2496,34 @@ static void mode_2D_spiral_galaxy(void) {
   NsContext ctx;
   if (!nsInit(ctx, sizeof(NsBaseState), SEGMENT.check2, SEGMENT.check3)) FX_FALLBACK_STATIC; // check2=Drift, check3=Wrap
   NsBaseState* st = reinterpret_cast<NsBaseState*>(SEGENV.data);
-  nsStepSpeed(ctx, st, SEGMENT.speed);
+  nsUpdateTimeStep(ctx, st, SEGMENT.speed);
 
-  uint8_t c3_8    = nsC3ToU8(SEGMENT.custom3);           // Wander slider (0..255)
-  uint8_t baseArm = nsPhase(st->timeQ8, 1430);           // 4-arm spin angle
-  uint8_t cycA    = nsPhase(st->timeQ8, 468);            // inward-spiral vs supernova cycle
-  int32_t rSign   = ((sin8_t(cycA) - 128) > nsScale(SEGMENT.intensity, -128, 72)) ? -115 : 320; // -115=inward, +320=supernova
+  uint8_t c3_8    = (uint8_t)(SEGMENT.custom3 << 3);           // Wander slider (0..255)
+  uint8_t baseArm = nsAngleFromTime(st->timeQ8, 1430);           // 4-arm spin angle
+  uint8_t cycA    = nsAngleFromTime(st->timeQ8, 468);            // inward-spiral vs supernova cycle
+  int32_t radialPush   = ((sin8_t(cycA) - 128) > map(SEGMENT.intensity, 0, 255, -128, 72)) ? -115 : 320; // -115=inward, +320=supernova
 
   // Smooth Perlin core wander scaled by Wander slider
   uint16_t tWander = (uint16_t)(st->timeQ8 >> 3);
-  int32_t wanderQ8 = nsScale(c3_8, 64, 409);
+  int32_t wanderQ8 = map(c3_8, 0, 255, 64, 409);
   int32_t roamX = (((ctx.cols * 36) >> 7) * wanderQ8) >> 8;
   int32_t roamY = (((ctx.rows * 36) >> 7) * wanderQ8) >> 8;
-  int32_t gx = ctx.cx + ((int32_t)perlin8(100, tWander) - 128) * roamX;
-  int32_t gy = ctx.cy + ((int32_t)perlin8(600, tWander) - 128) * roamY;
+  int32_t gx = ctx.centerX + ((int32_t)perlin8(100, tWander) - 128) * roamX;
+  int32_t gy = ctx.centerY + ((int32_t)perlin8(600, tWander) - 128) * roamY;
 
   int32_t armR = ctx.minDim * 61;                        // arm nozzle radius (~24% of minDim, Q8)
-  int32_t rad8 = nsRad(ctx, nsScale(c3_8, 368, 688), 224, 1450);
-  uint8_t basePal = (uint8_t)(st->colorPhaseQ8 >> 8);
+  int32_t brushRad = nsScaledRadius(ctx, map(c3_8, 0, 255, 368, 688), 224, 1450);
+  uint8_t palOffset = (uint8_t)(st->colorPhaseQ8 >> 8);
 
   for (int32_t a = 0; a < 4; a++) {
     uint8_t ang = (uint8_t)(baseArm + a * 64);           // 4 arms spaced 90 deg apart
-    int32_t cA = (cos8_t(ang) - 128), sA = (sin8_t(ang) - 128);
-    // Combine radial push (rSign) with tangential swirl (345)
-    int32_t vx = ((((cA * rSign) - (sA * 345)) >> 8) * ctx.velMagQ8) >> 7;
-    int32_t vy = ((((sA * rSign) + (cA * 345)) >> 8) * ctx.velMagQ8) >> 7;
-    nsInjectQ8(ctx, gx + ((cA * armR) >> 7), gy + ((sA * armR) >> 7), vx, vy, SEGMENT.color_from_palette((uint8_t)(basePal + a * 64), false, PALETTE_SOLID_WRAP, 0), rad8, 185);
+    int32_t cosA = (cos8_t(ang) - 128), sinA = (sin8_t(ang) - 128);
+    // Combine radial push (radialPush) with tangential swirl (345)
+    int32_t vx = ((((cosA * radialPush) - (sinA * 345)) >> 8) * ctx.baseVelQ8) >> 7;
+    int32_t vy = ((((sinA * radialPush) + (cosA * 345)) >> 8) * ctx.baseVelQ8) >> 7;
+    nsInjectFluid(ctx, gx + ((cosA * armR) >> 7), gy + ((sinA * armR) >> 7), vx, vy, SEGMENT.color_from_palette((uint8_t)(palOffset + a * 64), false, PALETTE_SOLID_WRAP, 0), brushRad, 185);
   }
-  nsStepSolver(ctx, st, SEGMENT.custom1, SEGMENT.custom2);
+  nsStepFluid(ctx, st, SEGMENT.custom1, SEGMENT.custom2);
 }
 static const char _data_FX_MODE_NS_SPIRAL_GALAXY[] PROGMEM =
   "NS Spiral Galaxy@Speed,Supernova,Visc,Fade,Wander,Walls,Drift,Wrap;!,!;!;2;sx=160,ix=120,c1=24,c2=46,c3=12,o1=1,o2=0,o3=0";
@@ -2547,28 +2533,28 @@ static void mode_2D_magnetic_dipoles(void) {
   NsContext ctx;
   if (!nsInit(ctx, sizeof(NsBaseState), SEGMENT.check2, SEGMENT.check3)) FX_FALLBACK_STATIC; // check2=Drift, check3=Wrap
   NsBaseState* st = reinterpret_cast<NsBaseState*>(SEGENV.data);
-  nsStepSpeed(ctx, st, SEGMENT.speed);
+  nsUpdateTimeStep(ctx, st, SEGMENT.speed);
 
-  uint8_t c3_8  = nsC3ToU8(SEGMENT.custom3);             // Nozzle slider (0..255)
-  uint8_t dipA  = nsPhase(st->timeQ8, 650);              // dipole orbit angle
-  uint8_t spinA = nsPhase(st->timeQ8, 834);              // nozzle ring spin angle
-  int32_t sep   = nsScale(SEGMENT.intensity, 26, 92);    // pole separation fraction (10%..36% of panel)
+  uint8_t c3_8  = (uint8_t)(SEGMENT.custom3 << 3);             // Nozzle slider (0..255)
+  uint8_t dipA  = nsAngleFromTime(st->timeQ8, 650);              // dipole orbit angle
+  uint8_t spinA = nsAngleFromTime(st->timeQ8, 834);              // nozzle ring spin angle
+  int32_t sep   = map(SEGMENT.intensity, 0, 255, 26, 92);    // pole separation fraction (10%..36% of panel)
   int32_t ox    = (cos8_t(dipA) - 128) * ((ctx.cols * sep) >> 7);
   int32_t oy    = (sin8_t(dipA) - 128) * ((ctx.rows * sep) >> 7);
   int32_t off   = ctx.minDim * 20;                       // nozzle ring radius around each pole (Q8)
-  int32_t vM    = (ctx.velMagQ8 * 355) >> 8;             // tangential jet speed
-  int32_t rad8  = nsRad(ctx, nsScale(c3_8, 320, 640), 224, 1450);
-  uint8_t basePal = (uint8_t)(st->colorPhaseQ8 >> 8);
-  uint32_t col1 = SEGMENT.color_from_palette(basePal, false, PALETTE_SOLID_WRAP, 0), col2 = SEGMENT.color_from_palette((uint8_t)(basePal + 128), false, PALETTE_SOLID_WRAP, 0); // complementary pole colors
+  int32_t jetSpeed    = (ctx.baseVelQ8 * 355) >> 8;             // tangential jet speed
+  int32_t brushRad  = nsScaledRadius(ctx, map(c3_8, 0, 255, 320, 640), 224, 1450);
+  uint8_t palOffset = (uint8_t)(st->colorPhaseQ8 >> 8);
+  uint32_t col1 = SEGMENT.color_from_palette(palOffset, false, PALETTE_SOLID_WRAP, 0), col2 = SEGMENT.color_from_palette((uint8_t)(palOffset + 128), false, PALETTE_SOLID_WRAP, 0); // complementary pole colors
 
   for (int32_t k = 0; k < 4; k++) {
     uint8_t a  = (uint8_t)(spinA + k * 64);              // 4 nozzles at 90 deg intervals
     int32_t dx = ((cos8_t(a) - 128) * off) >> 7, dy = ((sin8_t(a) - 128) * off) >> 7;
-    int32_t vx = (-(sin8_t(a) - 128) * vM) >> 7, vy = ((cos8_t(a) - 128) * vM) >> 7;
-    nsInjectQ8(ctx, ctx.cx + ox + dx, ctx.cy + oy + dy,  vx,  vy, col1, rad8, 165); // CW pole
-    nsInjectQ8(ctx, ctx.cx - ox + dx, ctx.cy - oy + dy, -vx, -vy, col2, rad8, 165); // CCW pole
+    int32_t vx = (-(sin8_t(a) - 128) * jetSpeed) >> 7, vy = ((cos8_t(a) - 128) * jetSpeed) >> 7;
+    nsInjectFluid(ctx, ctx.centerX + ox + dx, ctx.centerY + oy + dy,  vx,  vy, col1, brushRad, 165); // CW pole
+    nsInjectFluid(ctx, ctx.centerX - ox + dx, ctx.centerY - oy + dy, -vx, -vy, col2, brushRad, 165); // CCW pole
   }
-  nsStepSolver(ctx, st, SEGMENT.custom1, SEGMENT.custom2);
+  nsStepFluid(ctx, st, SEGMENT.custom1, SEGMENT.custom2);
 }
 static const char _data_FX_MODE_NS_DIPOLES[] PROGMEM =
   "NS Magnetic Dipoles@Speed,Separation,Visc,Fade,Nozzle,Walls,Drift,Wrap;!,!;!;2;sx=160,ix=145,c1=24,c3=13,o1=1,o2=0,o3=0";
@@ -2578,33 +2564,33 @@ static void mode_2D_thermal_rift(void) {
   NsContext ctx;
   if (!nsInit(ctx, sizeof(NsBaseState), false, false)) FX_FALLBACK_STATIC;
   NsBaseState* st = reinterpret_cast<NsBaseState*>(SEGENV.data);
-  nsStepSpeed(ctx, st, SEGMENT.speed);
+  nsUpdateTimeStep(ctx, st, SEGMENT.speed);
 
-  ctx.dmode = 2; // Blue sinks, Red rises
-  int32_t gAmp = nsScale(SEGMENT.intensity, 45, 175);    // Thermal slider -> buoyancy strength
-  ctx.gy = SEGMENT.check3 ? -gAmp : gAmp;                // check3=Flip G
+  ctx.densityMode = 2; // Blue sinks, Red rises
+  int32_t gAmp = map(SEGMENT.intensity, 0, 255, 45, 175);    // Thermal slider -> buoyancy strength
+  ctx.gravityY = SEGMENT.check3 ? -gAmp : gAmp;                // check3=Flip G
 
   int32_t pairs = 1 + (SEGMENT.custom3 >> 3);            // 1..4 pairs across 0..31
-  int32_t rad8  = nsRad(ctx, 480 - pairs * 32, 224, 1500);
-  int32_t vM    = (ctx.velMagQ8 * nsScale(SEGMENT.intensity, 170, 315)) >> 8;
+  int32_t brushRad  = nsScaledRadius(ctx, 480 - pairs * 32, 224, 1500);
+  int32_t jetSpeed    = (ctx.baseVelQ8 * map(SEGMENT.intensity, 0, 255, 170, 315)) >> 8;
   int32_t maxX  = ((ctx.cols - 1) << 8) - ctx.marginQ8;
   int32_t maxY  = ((ctx.rows - 1) << 8) - ctx.marginQ8;
   uint16_t tSway  = (uint16_t)(st->timeQ8 >> 2);         // smooth Perlin sway time
   uint16_t tPulse = (uint16_t)(st->timeQ8);              // Perlin surge & palette time
-  uint8_t  hotI   = (uint8_t)nsScale(perlin8(10, tPulse), 154, 242);  // warm palette band
-  uint8_t  coldI  = (uint8_t)nsScale(perlin8(310, tPulse), 10, 98);   // cool palette band
+  uint8_t  hotI   = (uint8_t)map(perlin8(10, tPulse), 0, 255, 154, 242);  // warm palette band
+  uint8_t  coldI  = (uint8_t)map(perlin8(310, tPulse), 0, 255, 10, 98);   // cool palette band
 
   if (SEGMENT.check2) {                                  // check2=Crossfire: angled corner jets
     for (int32_t p = 0; p < pairs; p++) {
       bool right     = (p & 1) != 0;
       uint16_t seed  = (uint16_t)(p * 731);
       int32_t spread = (p >> 1) * (ctx.cols * 42);       // offset extra pairs inward
-      int32_t sp     = (vM * nsScale(perlin8(seed, tPulse), 210, 350)) >> 8;
+      int32_t sp     = (jetSpeed * map(perlin8(seed, tPulse), 0, 255, 210, 350)) >> 8;
       uint8_t aH     = (uint8_t)((right ? 160 : 224) + (((int32_t)perlin8((uint16_t)(seed + 200), tSway) - 128) >> 2));
       uint8_t aC     = (uint8_t)((right ?  96 :  32) + (((int32_t)perlin8((uint16_t)(seed + 400), tSway) - 128) >> 2));
       int32_t x      = right ? (maxX - spread) : (ctx.marginQ8 + spread);
-      nsInjectQ8(ctx, x, maxY,         ((cos8_t(aH) - 128) * sp) >> 7, ((sin8_t(aH) - 128) * sp) >> 7, SEGMENT.color_from_palette((uint8_t)(hotI  + p * 14), false, PALETTE_SOLID_WRAP, 0), rad8, 220);
-      nsInjectQ8(ctx, x, ctx.marginQ8, ((cos8_t(aC) - 128) * sp) >> 7, ((sin8_t(aC) - 128) * sp) >> 7, SEGMENT.color_from_palette((uint8_t)(coldI + p * 14), false, PALETTE_SOLID_WRAP, 0), rad8, 220);
+      nsInjectFluid(ctx, x, maxY,         ((cos8_t(aH) - 128) * sp) >> 7, ((sin8_t(aH) - 128) * sp) >> 7, SEGMENT.color_from_palette((uint8_t)(hotI  + p * 14), false, PALETTE_SOLID_WRAP, 0), brushRad, 220);
+      nsInjectFluid(ctx, x, ctx.marginQ8, ((cos8_t(aC) - 128) * sp) >> 7, ((sin8_t(aC) - 128) * sp) >> 7, SEGMENT.color_from_palette((uint8_t)(coldI + p * 14), false, PALETTE_SOLID_WRAP, 0), brushRad, 220);
     }
   } else {                                               // default: vertical opposing plumes with smooth Perlin sway
     int32_t spacing = (ctx.cols << 8) / pairs;
@@ -2613,14 +2599,14 @@ static void mode_2D_thermal_rift(void) {
       int32_t bx    = p * spacing + (spacing >> 1) - 128;
       int32_t swayH = (((int32_t)perlin8((uint16_t)(seed + 100), tSway) - 128) * (ctx.cols * 38)) >> 7;
       int32_t swayC = (((int32_t)perlin8((uint16_t)(seed + 300), tSway) - 128) * (ctx.cols * 42)) >> 7;
-      int32_t sp    = (vM * nsScale(perlin8(seed, tPulse), 180, 300)) >> 8;
+      int32_t sp    = (jetSpeed * map(perlin8(seed, tPulse), 0, 255, 180, 300)) >> 8;
       int32_t vxH   = (((int32_t)perlin8((uint16_t)(seed + 500), tPulse) - 128) * sp) >> 9;
       int32_t vxC   = (((int32_t)perlin8((uint16_t)(seed + 700), tPulse) - 128) * sp) >> 9;
-      nsInjectQ8(ctx, constrain(bx + swayH, ctx.marginQ8, maxX), maxY,         vxH, -sp, SEGMENT.color_from_palette((uint8_t)(hotI  + p * 12), false, PALETTE_SOLID_WRAP, 0), rad8, 175);
-      nsInjectQ8(ctx, constrain(bx + swayC, ctx.marginQ8, maxX), ctx.marginQ8, vxC,  sp, SEGMENT.color_from_palette((uint8_t)(coldI + p * 12), false, PALETTE_SOLID_WRAP, 0), rad8, 175);
+      nsInjectFluid(ctx, constrain(bx + swayH, ctx.marginQ8, maxX), maxY,         vxH, -sp, SEGMENT.color_from_palette((uint8_t)(hotI  + p * 12), false, PALETTE_SOLID_WRAP, 0), brushRad, 175);
+      nsInjectFluid(ctx, constrain(bx + swayC, ctx.marginQ8, maxX), ctx.marginQ8, vxC,  sp, SEGMENT.color_from_palette((uint8_t)(coldI + p * 12), false, PALETTE_SOLID_WRAP, 0), brushRad, 175);
     }
   }
-  nsStepSolver(ctx, st, SEGMENT.custom1, SEGMENT.custom2);
+  nsStepFluid(ctx, st, SEGMENT.custom1, SEGMENT.custom2);
 }
 static const char _data_FX_MODE_NS_THERMAL_RIFT[] PROGMEM =
   "NS Thermal Rift@Speed,Thermal,Visc,Fade,Jet Pairs,Walls,Crossfire,Flip G;!,!;!;2;sx=155,ix=175,c1=28,c3=12,o1=1,o2=0,o3=0";
@@ -2630,35 +2616,35 @@ static void mode_2D_jet_collider(void) {
   NsContext ctx;
   if (!nsInit(ctx, sizeof(NsBaseState), false, false)) FX_FALLBACK_STATIC;
   NsBaseState* st = reinterpret_cast<NsBaseState*>(SEGENV.data);
-  nsStepSpeed(ctx, st, SEGMENT.speed);
+  nsUpdateTimeStep(ctx, st, SEGMENT.speed);
 
-  int32_t jets   = nsMapC3(2, 6);                        // Jets slider -> 2..6
-  int32_t rx     = ctx.cx - ctx.marginQ8, ry = ctx.cy - ctx.marginQ8, hubR = ctx.minDim * 22;
-  int32_t rad8   = nsRad(ctx, 500 - jets * 36, 224, 1500);
-  int32_t thresh = nsScale(SEGMENT.intensity, 190, 5);   // higher Pulse Duty -> lower gate threshold
-  uint8_t rot    = nsPhase(st->timeQ8, 520), pul = nsPhase(st->timeQ8, 1240);
+  int32_t jets   = map(SEGMENT.custom3, 0, 31, 2, 6);                        // Jets slider -> 2..6
+  int32_t rx     = ctx.centerX - ctx.marginQ8, ry = ctx.centerY - ctx.marginQ8, hubR = ctx.minDim * 22;
+  int32_t brushRad   = nsScaledRadius(ctx, 500 - jets * 36, 224, 1500);
+  int32_t thresh = map(SEGMENT.intensity, 0, 255, 190, 5);   // higher Pulse Duty -> lower gate threshold
+  uint8_t rot    = nsAngleFromTime(st->timeQ8, 520), pul = nsAngleFromTime(st->timeQ8, 1240);
   uint8_t aimOff = SEGMENT.check3 ? 28 : 0;              // check3=Swirl Aim (~40 deg tilt)
-  uint8_t basePal = (uint8_t)(st->colorPhaseQ8 >> 8);
+  uint8_t palOffset = (uint8_t)(st->colorPhaseQ8 >> 8);
 
   for (int32_t k = 0; k < jets; k++) {
     uint8_t w = sin8_t((uint8_t)(pul + k * 43));         // staggered pulse wave per jet
     if (w < thresh) continue;                            // jet off during low part of duty cycle
     int32_t env = 120 + (((w - thresh) * 165) / max<int32_t>(1, 255 - thresh));
-    int32_t sp  = (((ctx.velMagQ8 * 420) >> 8) * env) >> 8;
+    int32_t sp  = (((ctx.baseVelQ8 * 420) >> 8) * env) >> 8;
     uint8_t a   = (uint8_t)(((k * 256) / jets) + (SEGMENT.check2 ? rot : (((sin8_t((uint8_t)(rot + k * 41)) - 128) * 18) >> 7)));
-    uint32_t col = SEGMENT.color_from_palette((uint8_t)(basePal + ((k * 256) / jets)), false, PALETTE_SOLID_WRAP, 0);
+    uint32_t col = SEGMENT.color_from_palette((uint8_t)(palOffset + ((k * 256) / jets)), false, PALETTE_SOLID_WRAP, 0);
 
     if (SEGMENT.check2) {                                // check2=Pinwheel: fire outward from central hub
-      uint8_t fA = (uint8_t)(a + aimOff);
-      nsInjectQ8(ctx, ctx.cx + (((cos8_t(a) - 128) * hubR) >> 7), ctx.cy + (((sin8_t(a) - 128) * hubR) >> 7),
-                 ((cos8_t(fA) - 128) * sp) >> 5, ((sin8_t(fA) - 128) * sp) >> 5, col, rad8, 230);
+      uint8_t fireAngle = (uint8_t)(a + aimOff);
+      nsInjectFluid(ctx, ctx.centerX + (((cos8_t(a) - 128) * hubR) >> 7), ctx.centerY + (((sin8_t(a) - 128) * hubR) >> 7),
+                 ((cos8_t(fireAngle) - 128) * sp) >> 5, ((sin8_t(fireAngle) - 128) * sp) >> 5, col, brushRad, 230);
     } else {                                             // default: fire inward from rim toward center
-      uint8_t fA = (uint8_t)(a + 128 + aimOff + (((sin8_t((uint8_t)((rot << 1) + k * 67)) - 128) * 12) >> 7));
-      nsInjectQ8(ctx, ctx.cx + (((cos8_t(a) - 128) * rx) >> 7), ctx.cy + (((sin8_t(a) - 128) * ry) >> 7),
-                 ((cos8_t(fA) - 128) * sp) >> 7, ((sin8_t(fA) - 128) * sp) >> 7, col, rad8, 240);
+      uint8_t fireAngle = (uint8_t)(a + 128 + aimOff + (((sin8_t((uint8_t)((rot << 1) + k * 67)) - 128) * 12) >> 7));
+      nsInjectFluid(ctx, ctx.centerX + (((cos8_t(a) - 128) * rx) >> 7), ctx.centerY + (((sin8_t(a) - 128) * ry) >> 7),
+                 ((cos8_t(fireAngle) - 128) * sp) >> 7, ((sin8_t(fireAngle) - 128) * sp) >> 7, col, brushRad, 240);
     }
   }
-  nsStepSolver(ctx, st, SEGMENT.custom1, SEGMENT.custom2);
+  nsStepFluid(ctx, st, SEGMENT.custom1, SEGMENT.custom2);
 }
 static const char _data_FX_MODE_NS_JET_COLLIDER[] PROGMEM =
   "NS Jet Collider@Speed,Pulse Duty,Visc,Fade,Jets,Walls,Pinwheel,Swirl Aim;!,!;!;2;sx=155,ix=165,c1=36,c3=8,o1=1,o2=0,o3=0";
@@ -2668,32 +2654,32 @@ static void mode_2D_kaleido_ink(void) {
   NsContext ctx;
   if (!nsInit(ctx, sizeof(NsBaseState), false, SEGMENT.check3)) FX_FALLBACK_STATIC; // check3=Wrap
   NsBaseState* st = reinterpret_cast<NsBaseState*>(SEGENV.data);
-  nsStepSpeed(ctx, st, SEGMENT.speed);
+  nsUpdateTimeStep(ctx, st, SEGMENT.speed);
 
-  int32_t folds = nsMapC3(2, 8);                         // Symmetry slider -> 2..8
+  int32_t folds = map(SEGMENT.custom3, 0, 31, 2, 8);                         // Symmetry slider -> 2..8
   uint32_t t = st->timeQ8;
-  uint8_t a1 = nsPhase(t, 580), a2 = nsPhase(t, 915), a3 = nsPhase(t, 175); // Lissajous X, Y & breathing phases
+  uint8_t a1 = nsAngleFromTime(t, 580), a2 = nsAngleFromTime(t, 915), a3 = nsAngleFromTime(t, 175); // Lissajous X, Y & breathing phases
   int32_t R  = ctx.minDim * 102;                         // max roam radius (~40% of minDim, Q8)
   // Base brush offset (bx, by) on a breathing Lissajous curve
-  int32_t bx  = ((sin8_t(a1) - 128) * ((R * nsScale(sin8_t(a3), 145, 255)) >> 8)) >> 7;
-  int32_t by  = ((sin8_t(a2) - 128) * ((R * nsScale(sin8_t((uint8_t)(a3 + 64)), 145, 255)) >> 8)) >> 7;
-  int32_t th  = (ctx.velMagQ8 * nsScale(SEGMENT.intensity, 18, 258)) >> 8; // Jet Melt -> thrust
+  int32_t bx  = ((sin8_t(a1) - 128) * ((R * map(sin8_t(a3), 0, 255, 145, 255)) >> 8)) >> 7;
+  int32_t by  = ((sin8_t(a2) - 128) * ((R * map(sin8_t((uint8_t)(a3 + 64)), 0, 255, 145, 255)) >> 8)) >> 7;
+  int32_t th  = (ctx.baseVelQ8 * map(SEGMENT.intensity, 0, 255, 18, 258)) >> 8; // Jet Melt -> thrust
   int32_t dvx = ((cos8_t(a1) - 128) * th) >> 7, dvy = ((cos8_t(a2) - 128) * th) >> 7;
-  int32_t rad8 = nsRad(ctx, nsScale(SEGMENT.intensity, 240, 380), 170, 960);
+  int32_t brushRad = nsScaledRadius(ctx, map(SEGMENT.intensity, 0, 255, 240, 380), 170, 960);
   int32_t mirrors = SEGMENT.check2 ? 2 : 1;              // check2=Mirror adds a Y-reflected copy per fold
-  uint8_t basePal = (uint8_t)(st->colorPhaseQ8 >> 8);
+  uint8_t palOffset = (uint8_t)(st->colorPhaseQ8 >> 8);
 
   for (int32_t k = 0; k < folds; k++) {
     uint8_t ang = (uint8_t)((k * 256) / folds);          // fold rotation angle
     int32_t ca = (cos8_t(ang) - 128), sa = (sin8_t(ang) - 128);
     for (int32_t m = 0; m < mirrors; m++) {
       int32_t py = m ? -by : by, vy = m ? -dvy : dvy;    // mirror Y when m==1
-      uint32_t col = SEGMENT.color_from_palette((uint8_t)(basePal + ang + m * 96 + (a1 >> 1)), false, PALETTE_SOLID_WRAP, 0);
-      nsInjectQ8(ctx, ctx.cx + ((bx * ca - py * sa) >> 7), ctx.cy + ((bx * sa + py * ca) >> 7),
-                 (dvx * ca - vy * sa) >> 7, (dvx * sa + vy * ca) >> 7, col, rad8, 240);
+      uint32_t col = SEGMENT.color_from_palette((uint8_t)(palOffset + ang + m * 96 + (a1 >> 1)), false, PALETTE_SOLID_WRAP, 0);
+      nsInjectFluid(ctx, ctx.centerX + ((bx * ca - py * sa) >> 7), ctx.centerY + ((bx * sa + py * ca) >> 7),
+                 (dvx * ca - vy * sa) >> 7, (dvx * sa + vy * ca) >> 7, col, brushRad, 240);
     }
   }
-  nsStepSolver(ctx, st, SEGMENT.custom1, SEGMENT.custom2);
+  nsStepFluid(ctx, st, SEGMENT.custom1, SEGMENT.custom2);
 }
 static const char _data_FX_MODE_NS_KALEIDO_INK[] PROGMEM =
   "NS Kaleido Ink@Speed,Jet Melt,Visc,Fade,Symmetry,Walls,Mirror,Wrap;!,!;!;2;sx=145,ix=95,c1=110,c3=16,o1=1,o2=1,o3=0";
@@ -2703,39 +2689,39 @@ static void mode_2D_vortex_reactor(void) {
   NsContext ctx;
   if (!nsInit(ctx, sizeof(NsBaseState), false, false)) FX_FALLBACK_STATIC;
   NsBaseState* st = reinterpret_cast<NsBaseState*>(SEGENV.data);
-  int32_t dtQ8 = nsStepSpeed(ctx, st, SEGMENT.speed);
+  int32_t dtQ8 = nsUpdateTimeStep(ctx, st, SEGMENT.speed);
 
   bool binary = SEGMENT.check2, outward = SEGMENT.check3; // check2=Binary twin cores, check3=Outward repulsion
-  uint8_t orbitA = nsPhase(st->timeQ8, 540), armA = nsPhase(st->timeQ8, 1080);
-  ctx.dmode = 1;                                         // brightness-weighted radial force
-  int32_t gAmp = nsScale(SEGMENT.intensity, 70, 240);    // Vortex slider -> radial pull/push
-  ctx.gR = outward ? -gAmp : (gAmp >> 1);
+  uint8_t orbitA = nsAngleFromTime(st->timeQ8, 540), armA = nsAngleFromTime(st->timeQ8, 1080);
+  ctx.densityMode = 1;                                         // brightness-weighted radial force
+  int32_t gAmp = map(SEGMENT.intensity, 0, 255, 70, 240);    // Vortex slider -> radial pull/push
+  ctx.radialGravity = outward ? -gAmp : (gAmp >> 1);
 
   int32_t r0 = max<int32_t>(2, (ctx.simW * (binary ? 18 : 28)) >> 7); // vortex core softening radius (sim cells)
   int32_t swirlDir = outward ? (sin8_t(orbitA >> 1) - 128) : 128;
-  int32_t V = (nsScale(SEGMENT.intensity, 145, 385) * swirlDir) >> 7;
+  int32_t V = (map(SEGMENT.intensity, 0, 255, 145, 385) * swirlDir) >> 7;
   nsApplyLorentzSwirl(ctx, binary, orbitA, r0, r0 * r0, V, dtQ8);
 
-  int32_t arms = nsMapC3(2, 6);                          // Arms slider -> 2..6
+  int32_t arms = map(SEGMENT.custom3, 0, 31, 2, 6);                          // Arms slider -> 2..6
   int32_t sepLed = binary ? ctx.minDim * 56 : 0;         // binary core separation (~22% of minDim, Q8)
   int32_t ox = ((cos8_t(orbitA) - 128) * sepLed) >> 7, oy = ((sin8_t(orbitA) - 128) * sepLed) >> 7;
   int32_t armR = ctx.minDim * (outward ? 20 : (binary ? 34 : 64));
-  int32_t rad8 = nsRad(ctx, 420 - arms * 20, 224, 1400);
-  int32_t vArm = (ctx.velMagQ8 * (outward ? 160 : -190)) >> 8;
-  uint8_t basePal = (uint8_t)(st->colorPhaseQ8 >> 8);
+  int32_t brushRad = nsScaledRadius(ctx, 420 - arms * 20, 224, 1400);
+  int32_t vArm = (ctx.baseVelQ8 * (outward ? 160 : -190)) >> 8;
+  uint8_t palOffset = (uint8_t)(st->colorPhaseQ8 >> 8);
 
   for (int32_t g = 0; g < (binary ? 2 : 1); g++) {       // 1 core or 2 orbiting cores
-    int32_t gx0 = binary ? (g ? ctx.cx - ox : ctx.cx + ox) : ctx.cx;
-    int32_t gy0 = binary ? (g ? ctx.cy - oy : ctx.cy + oy) : ctx.cy;
+    int32_t gx0 = binary ? (g ? ctx.centerX - ox : ctx.centerX + ox) : ctx.centerX;
+    int32_t gy0 = binary ? (g ? ctx.centerY - oy : ctx.centerY + oy) : ctx.centerY;
     for (int32_t k = 0; k < arms; k++) {
       uint8_t a = (uint8_t)(armA + ((k * 256) / arms) + g * 48);
       int32_t ca = (cos8_t(a) - 128), sa = (sin8_t(a) - 128);
-      uint32_t col = SEGMENT.color_from_palette((uint8_t)(basePal + g * 128 + ((k * 256) / arms)), false, PALETTE_SOLID_WRAP, 0);
-      nsInjectQ8(ctx, gx0 + ((ca * armR) >> 7), gy0 + ((sa * armR) >> 7),
-                 (ca * vArm) >> 7, (sa * vArm) >> 7, col, rad8, 210);
+      uint32_t col = SEGMENT.color_from_palette((uint8_t)(palOffset + g * 128 + ((k * 256) / arms)), false, PALETTE_SOLID_WRAP, 0);
+      nsInjectFluid(ctx, gx0 + ((ca * armR) >> 7), gy0 + ((sa * armR) >> 7),
+                 (ca * vArm) >> 7, (sa * vArm) >> 7, col, brushRad, 210);
     }
   }
-  nsStepSolver(ctx, st, SEGMENT.custom1, SEGMENT.custom2);
+  nsStepFluid(ctx, st, SEGMENT.custom1, SEGMENT.custom2);
 }
 static const char _data_FX_MODE_NS_REACTOR[] PROGMEM =
   "NS Vortex Reactor@Speed,Vortex,Visc,Fade,Arms,Walls,Binary,Outward;!,!;!;2;sx=150,ix=170,c1=36,c3=16,o1=1,o2=1,o3=0";
@@ -2745,19 +2731,19 @@ static void mode_2D_rayleigh_curtain(void) {
   NsContext ctx;
   if (!nsInit(ctx, sizeof(NsBaseState), false, false)) FX_FALLBACK_STATIC;
   NsBaseState* st = reinterpret_cast<NsBaseState*>(SEGENV.data);
-  int32_t dtQ8 = nsStepSpeed(ctx, st, SEGMENT.speed);
+  int32_t dtQ8 = nsUpdateTimeStep(ctx, st, SEGMENT.speed);
   bool up = SEGMENT.check2;                              // check2=Rise (curtain rises from bottom)
 
-  ctx.dmode = 1;                                         // bright dye experiences gravity/buoyancy
-  int32_t gAmp = nsScale(SEGMENT.intensity, 75, 220);    // Buoyancy slider
-  ctx.gy = up ? -gAmp : gAmp;
-  if (SEGMENT.check3) nsApplyCrosswind(ctx, up, nsPhase(st->timeQ8, 520), nsPhase(st->timeQ8, 860), dtQ8); // check3=Wind
+  ctx.densityMode = 1;                                         // bright dye experiences gravity/buoyancy
+  int32_t gAmp = map(SEGMENT.intensity, 0, 255, 75, 220);    // Buoyancy slider
+  ctx.gravityY = up ? -gAmp : gAmp;
+  if (SEGMENT.check3) nsApplyCrosswind(ctx, up, nsAngleFromTime(st->timeQ8, 520), nsAngleFromTime(st->timeQ8, 860), dtQ8); // check3=Wind
 
-  int32_t waves = nsMapC3(2, 8);                         // Waves slider -> 2..8 Perlin ripples across width
+  int32_t waves = map(SEGMENT.custom3, 0, 31, 2, 8);                         // Waves slider -> 2..8 Perlin ripples across width
   int32_t band  = max<int32_t>(2, (ctx.rows * 46) >> 8);        // base curtain reservoir thickness (~18% of height)
   int32_t amp   = max<int32_t>(1, (ctx.rows * 24) >> 8);        // Perlin wave depth amplitude
-  uint8_t rate  = (uint8_t)constrain((nsScale(SEGMENT.intensity, 24, 66) * nsScale((uint8_t)dtQ8, 72, 256)) >> 8, 4, 255);
-  uint8_t basePal = (uint8_t)(st->colorPhaseQ8 >> 8);
+  uint8_t rate  = (uint8_t)constrain((map(SEGMENT.intensity, 0, 255, 24, 66) * map((uint8_t)dtQ8, 0, 255, 72, 256)) >> 8, 4, 255);
+  uint8_t palOffset = (uint8_t)(st->colorPhaseQ8 >> 8);
   uint16_t tWave  = (uint16_t)(st->timeQ8 >> 1);         // smooth Perlin wave time
   int32_t  stepX  = (waves << 8) / ctx.cols;             // Perlin X step per column (waves cells across panel)
   int32_t  palStepX_Q8 = (256 << 8) / ctx.cols;
@@ -2769,8 +2755,8 @@ static void mode_2D_rayleigh_curtain(void) {
     int32_t n   = (int32_t)perlin8((uint16_t)(x * stepX), tWave) - 128;
     int32_t lim = constrain(band + ((n * amp) >> 7), 1, ctx.rows >> 1);
     uint8_t palCol = up
-      ? (uint8_t)(basePal + 70 + ((perlin8((uint16_t)(x * 48 + 300), tWave) * 120) >> 8))
-      : (uint8_t)(basePal + (palXAcc >> 8));
+      ? (uint8_t)(palOffset + 70 + ((perlin8((uint16_t)(x * 48 + 300), tWave) * 120) >> 8))
+      : (uint8_t)(palOffset + (palXAcc >> 8));
     int32_t palYAcc = 0;
     for (int32_t yy = 0; yy < lim; yy++, palYAcc += palStepY_Q8) {
       int32_t y = up ? (ctx.rows - 1 - yy) : yy;
@@ -2778,7 +2764,7 @@ static void mode_2D_rayleigh_curtain(void) {
       SEGMENT.setPixelColorXY((int)x, (int)y, color_blend(SEGMENT.getPixelColorXY(x, y), tgt, rate));
     }
   }
-  nsStepSolver(ctx, st, SEGMENT.custom1, SEGMENT.custom2);
+  nsStepFluid(ctx, st, SEGMENT.custom1, SEGMENT.custom2);
 }
 static const char _data_FX_MODE_NS_RAYLEIGH[] PROGMEM =
   "NS Rayleigh Curtain@Speed,Buoyancy,Visc,Fade,Waves,Walls,Rise,Wind;!,!;!;2;sx=150,ix=175,c1=34,c2=64,c3=12,o1=1,o2=0,o3=0";
@@ -2787,7 +2773,7 @@ static const char _data_FX_MODE_NS_RAYLEIGH[] PROGMEM =
 struct RippleSlot {
   uint16_t xQ8, yQ8, ageQ8;                              // drop center (Q8 pixels) & lifetime counter (0 = free slot)
   uint8_t  pal;                                          // base palette index for this ripple
-  int8_t   sgn;                                          // +1 = expand outward, -1 = implode inward
+  int8_t   dir;                                          // +1 = expand outward, -1 = implode inward
 };
 struct InkRipplesState {
   NsBaseState base;
@@ -2799,9 +2785,9 @@ static void mode_2D_ink_ripples(void) {
   NsContext ctx;
   if (!nsInit(ctx, sizeof(InkRipplesState), false, false)) FX_FALLBACK_STATIC;
   InkRipplesState* st = reinterpret_cast<InkRipplesState*>(SEGENV.data);
-  int32_t dtQ8 = nsStepSpeed(ctx, &st->base, SEGMENT.speed);
-  uint8_t basePal = (uint8_t)(st->base.colorPhaseQ8 >> 8);
-  uint8_t c3_8 = nsC3ToU8(SEGMENT.custom3);              // Ring Size slider (0..255)
+  int32_t dtQ8 = nsUpdateTimeStep(ctx, &st->base, SEGMENT.speed);
+  uint8_t palOffset = (uint8_t)(st->base.colorPhaseQ8 >> 8);
+  uint8_t c3_8 = (uint8_t)(SEGMENT.custom3 << 3);              // Ring Size slider (0..255)
 
   st->nextQ8 = (int16_t)(st->nextQ8 - dtQ8);             // tick spawn timer
   if (st->nextQ8 <= 0) {
@@ -2810,33 +2796,33 @@ static void mode_2D_ink_ripples(void) {
         st->r[s].xQ8   = (uint16_t)(ctx.marginQ8 + ((hw_random8() * ctx.spanX) >> 8));
         st->r[s].yQ8   = (uint16_t)(ctx.marginQ8 + ((hw_random8() * ctx.spanY) >> 8));
         st->r[s].ageQ8 = 1;
-        st->r[s].pal   = (uint8_t)(basePal + (hw_random8() & 127));
-        st->r[s].sgn   = (SEGMENT.check3 && (hw_random8() & 1)) ? -1 : 1; // check3=Implode randomly reverses jets
+        st->r[s].pal   = (uint8_t)(palOffset + (hw_random8() & 127));
+        st->r[s].dir   = (SEGMENT.check3 && (hw_random8() & 1)) ? -1 : 1; // check3=Implode randomly reverses jets
         break;
       }
     }
-    st->nextQ8 = (int16_t)(constrain(nsScale(SEGMENT.intensity, 36, 6), 5, 36) << 8); // higher Drop Rate -> shorter wait
+    st->nextQ8 = (int16_t)(constrain(map(SEGMENT.intensity, 0, 255, 36, 6), 5, 36) << 8); // higher Drop Rate -> shorter wait
   }
 
-  int32_t maxR = (ctx.minDim * 52 * nsScale(c3_8, 85, 220)) >> 8; // max ring radius (Q8)
-  int32_t rad8 = nsRad(ctx, nsScale(c3_8, 310, 475), 200, 1200);
+  int32_t maxR = (ctx.minDim * 52 * map(c3_8, 0, 255, 85, 220)) >> 8; // max ring radius (Q8)
+  int32_t brushRad = nsScaledRadius(ctx, map(c3_8, 0, 255, 310, 475), 200, 1200);
 
   for (int32_t s = 0; s < 4; s++) {
     if (st->r[s].ageQ8 == 0) continue;
     if (st->r[s].ageQ8 >= 2560) { st->r[s].ageQ8 = 0; continue; } // expire after 10.0 Q8 time units
     int32_t fQ8 = (int32_t)st->r[s].ageQ8 / 10;          // normalized progress 0..255
     int32_t r8  = 128 + ((maxR * fQ8) >> 8);             // expanding ring radius (Q8)
-    int32_t sp  = (((ctx.velMagQ8 * 320) >> 8) * nsScale(sin8_t((uint8_t)(fQ8 >> 1)), 80, 255)) >> 8;
+    int32_t sp  = (((ctx.baseVelQ8 * 320) >> 8) * map(sin8_t((uint8_t)(fQ8 >> 1)), 0, 255, 80, 255)) >> 8;
 
     for (int32_t k = 0; k < 6; k++) {                    // 6 nozzles evenly around the ring
       uint8_t a  = (uint8_t)(k * 43 + s * 17);           // ~60 deg spacing
-      uint8_t fA = (uint8_t)(a + (st->r[s].sgn < 0 ? 128 : 0) + (SEGMENT.check2 ? 40 : 0)); // +128=inward, +40=Spin
-      nsInjectQ8(ctx, st->r[s].xQ8 + (((cos8_t(a) - 128) * r8) >> 7), st->r[s].yQ8 + (((sin8_t(a) - 128) * r8) >> 7),
-                 ((cos8_t(fA) - 128) * sp) >> 7, ((sin8_t(fA) - 128) * sp) >> 7, SEGMENT.color_from_palette((uint8_t)(st->r[s].pal + k * 14), false, PALETTE_SOLID_WRAP, 0), rad8, 200);
+      uint8_t fireAngle = (uint8_t)(a + (st->r[s].dir < 0 ? 128 : 0) + (SEGMENT.check2 ? 40 : 0)); // +128=inward, +40=Spin
+      nsInjectFluid(ctx, st->r[s].xQ8 + (((cos8_t(a) - 128) * r8) >> 7), st->r[s].yQ8 + (((sin8_t(a) - 128) * r8) >> 7),
+                 ((cos8_t(fireAngle) - 128) * sp) >> 7, ((sin8_t(fireAngle) - 128) * sp) >> 7, SEGMENT.color_from_palette((uint8_t)(st->r[s].pal + k * 14), false, PALETTE_SOLID_WRAP, 0), brushRad, 200);
     }
     st->r[s].ageQ8 = (uint16_t)(st->r[s].ageQ8 + dtQ8);
   }
-  nsStepSolver(ctx, &st->base, SEGMENT.custom1, SEGMENT.custom2);
+  nsStepFluid(ctx, &st->base, SEGMENT.custom1, SEGMENT.custom2);
 }
 static const char _data_FX_MODE_NS_INK_RIPPLES[] PROGMEM =
   "NS Ink Ripples@Speed,Drop Rate,Visc,Fade,Ring Size,Walls,Spin,Implode;!,!;!;2;sx=155,ix=155,c1=28,c3=15,o1=1,o2=0,o3=0";
@@ -2846,19 +2832,19 @@ static void mode_2D_plasma_ribbon(void) {
   NsContext ctx;
   if (!nsInit(ctx, sizeof(NsBaseState), false, false)) FX_FALLBACK_STATIC;
   NsBaseState* st = reinterpret_cast<NsBaseState*>(SEGENV.data);
-  nsStepSpeed(ctx, st, SEGMENT.speed);
-  uint8_t t1 = nsPhase(st->timeQ8, 580), t2 = nsPhase(st->timeQ8, 940);
+  nsUpdateTimeStep(ctx, st, SEGMENT.speed);
+  uint8_t t1 = nsAngleFromTime(st->timeQ8, 580), t2 = nsAngleFromTime(st->timeQ8, 940);
 
   if (SEGMENT.check2) {                                  // check2=Aurora enables upward buoyancy
-    ctx.dmode = 1;
-    ctx.gy = -nsScale(SEGMENT.intensity, 55, 130);
+    ctx.densityMode = 1;
+    ctx.gravityY = -map(SEGMENT.intensity, 0, 255, 55, 130);
   }
 
   int32_t ribs = 1 + (SEGMENT.custom3 >> 3);             // 1..4 ribbons across 0..31
-  int32_t sX   = ctx.cx - ctx.marginQ8, sY = ctx.cy - ctx.marginQ8;
-  int32_t rad8 = nsRad(ctx, 490 - ribs * 26, 250, 1450);
-  int32_t spd  = (ctx.velMagQ8 * nsScale(SEGMENT.intensity, 145, 340)) >> 8; // Shear Twist -> jet speed
-  uint8_t basePal = (uint8_t)(st->colorPhaseQ8 >> 8);
+  int32_t sX   = ctx.centerX - ctx.marginQ8, sY = ctx.centerY - ctx.marginQ8;
+  int32_t brushRad = nsScaledRadius(ctx, 490 - ribs * 26, 250, 1450);
+  int32_t spd  = (ctx.baseVelQ8 * map(SEGMENT.intensity, 0, 255, 145, 340)) >> 8; // Shear Twist -> jet speed
+  uint8_t palOffset = (uint8_t)(st->colorPhaseQ8 >> 8);
   int32_t rowStep = (ctx.rows << 8) / ribs;
 
   for (int32_t r = 0; r < ribs; r++) {
@@ -2866,8 +2852,8 @@ static void mode_2D_plasma_ribbon(void) {
     uint8_t ph2 = (uint8_t)(t2 + r * 64);
     int32_t gx, gy, vx, vy;
     if (SEGMENT.check3) {                                // check3=Figure-8 Lissajous path
-      gx = ctx.cx + (((sin8_t(ph) - 128) * ((sX * 220) >> 8)) >> 7);
-      gy = ctx.cy + (((sin8_t((uint8_t)(ph << 1)) - 128) * ((sY * 195) >> 8)) >> 7);
+      gx = ctx.centerX + (((sin8_t(ph) - 128) * ((sX * 220) >> 8)) >> 7);
+      gy = ctx.centerY + (((sin8_t((uint8_t)(ph << 1)) - 128) * ((sY * 195) >> 8)) >> 7);
       int32_t tx = (cos8_t(ph) - 128), ty = (cos8_t((uint8_t)(ph << 1)) - 128), tw = (sin8_t(ph2) - 128);
       vx = (((tx * 160 - ty * tw) >> 8) * spd) >> 7;
       vy = (((ty * 160 + tx * tw) >> 8) * spd) >> 7;
@@ -2875,15 +2861,15 @@ static void mode_2D_plasma_ribbon(void) {
       int32_t yB = SEGMENT.check2
         ? (((ctx.rows * (175 - r * 24)) >> 8) << 8)      // Aurora: stack near lower half so plumes rise
         : (r * rowStep + (rowStep >> 1) - 128);          // evenly spaced rows (Q8)
-      gx = ctx.cx + (((sin8_t(ph) - 128) * ((sX * 225) >> 8)) >> 7);
+      gx = ctx.centerX + (((sin8_t(ph) - 128) * ((sX * 225) >> 8)) >> 7);
       gy = constrain(yB + (((sin8_t(ph2) - 128) * (ctx.rows * 28)) >> 7), ctx.marginQ8, ((ctx.rows - 1) << 8) - ctx.marginQ8);
       vx = ((cos8_t(ph) - 128) * spd) >> 7;
       vy = (((sin8_t((uint8_t)(ph2 + 64)) - 128) * spd) >> 8) - (SEGMENT.check2 ? (spd >> 1) : 0);
     }
-    uint32_t col = SEGMENT.color_from_palette((uint8_t)(basePal + ((r * 256) / ribs) + (sin8_t(ph2) >> 3)), false, PALETTE_SOLID_WRAP, 0);
-    nsInjectQ8(ctx, gx, gy, vx, vy, col, rad8, 245);
+    uint32_t col = SEGMENT.color_from_palette((uint8_t)(palOffset + ((r * 256) / ribs) + (sin8_t(ph2) >> 3)), false, PALETTE_SOLID_WRAP, 0);
+    nsInjectFluid(ctx, gx, gy, vx, vy, col, brushRad, 245);
   }
-  nsStepSolver(ctx, st, SEGMENT.custom1, SEGMENT.custom2);
+  nsStepFluid(ctx, st, SEGMENT.custom1, SEGMENT.custom2);
 }
 static const char _data_FX_MODE_NS_PLASMA_RIBBON[] PROGMEM =
   "NS Plasma Ribbon@Speed,Shear Twist,Visc,Fade,Ribbons,Walls,Aurora,Figure-8;!,!;!;2;sx=145,ix=165,c1=34,c3=17,o1=1,o2=1,o3=1";
@@ -2893,19 +2879,19 @@ static void mode_2D_lava_cauldron(void) {
   NsContext ctx;
   if (!nsInit(ctx, sizeof(NsBaseState), false, false)) FX_FALLBACK_STATIC;
   NsBaseState* st = reinterpret_cast<NsBaseState*>(SEGENV.data);
-  int32_t dtQ8 = nsStepSpeed(ctx, st, SEGMENT.speed);
+  int32_t dtQ8 = nsUpdateTimeStep(ctx, st, SEGMENT.speed);
 
-  ctx.dmode = 1;                                         // bright lava rises via buoyancy
-  ctx.gy = -nsScale(SEGMENT.intensity, 125, 270);        // Heat slider -> upward buoyancy
-  if (SEGMENT.check2) nsApplyConvectionRolls(ctx, nsScale(SEGMENT.intensity, 96, 164), dtQ8); // check2=Convect
+  ctx.densityMode = 1;                                         // bright lava rises via buoyancy
+  ctx.gravityY = -map(SEGMENT.intensity, 0, 255, 125, 270);        // Heat slider -> upward buoyancy
+  if (SEGMENT.check2) nsApplyConvectionRolls(ctx, map(SEGMENT.intensity, 0, 255, 96, 164), dtQ8); // check2=Convect
 
-  int32_t burners = nsMapC3(2, 6);                       // Burners slider -> 2..6
+  int32_t burners = map(SEGMENT.custom3, 0, 31, 2, 6);                       // Burners slider -> 2..6
   int32_t spacing = (ctx.cols << 8) / burners;
   int32_t maxX    = ((ctx.cols - 1) << 8) - ctx.marginQ8;
   int32_t maxY    = ((ctx.rows - 1) << 8) - ctx.marginQ8;
-  int32_t rad8    = nsRad(ctx, 680, 300, 1850);
-  uint8_t thresh  = (uint8_t)nsScale(SEGMENT.intensity, 165, 50); // higher Heat -> more active burners
-  uint8_t basePal = (uint8_t)(st->colorPhaseQ8 >> 8);
+  int32_t brushRad    = nsScaledRadius(ctx, 680, 300, 1850);
+  uint8_t thresh  = (uint8_t)map(SEGMENT.intensity, 0, 255, 165, 50); // higher Heat -> more active burners
+  uint8_t palOffset = (uint8_t)(st->colorPhaseQ8 >> 8);
   uint16_t tMove  = (uint16_t)(st->timeQ8 >> 3);         // slow, smooth Perlin burner sway
   uint16_t tBoil  = (uint16_t)(st->timeQ8);              // Perlin boil & eruption time
 
@@ -2914,21 +2900,21 @@ static void mode_2D_lava_cauldron(void) {
     if (perlin8(seed, tBoil) < thresh) continue;         // burner pauses organically between boils
     int32_t nMove = (int32_t)perlin8((uint16_t)(seed + 200), tMove) - 128;
     int32_t bx    = constrain(i * spacing + (spacing >> 1) - 128 + ((nMove * spacing) >> 8), ctx.marginQ8, maxX);
-    int32_t vy    = -((ctx.velMagQ8 * 175) >> 8);
-    int32_t vx    = (((int32_t)perlin8((uint16_t)(seed + 400), tBoil) - 128) * (ctx.velMagQ8 >> 3)) >> 7;
-    nsInjectQ8(ctx, bx, maxY, vx, vy, SEGMENT.color_from_palette((uint8_t)(basePal + ((i * 256) / burners)), false, PALETTE_SOLID_WRAP, 0), rad8, 235);
+    int32_t vy    = -((ctx.baseVelQ8 * 175) >> 8);
+    int32_t vx    = (((int32_t)perlin8((uint16_t)(seed + 400), tBoil) - 128) * (ctx.baseVelQ8 >> 3)) >> 7;
+    nsInjectFluid(ctx, bx, maxY, vx, vy, SEGMENT.color_from_palette((uint8_t)(palOffset + ((i * 256) / burners)), false, PALETTE_SOLID_WRAP, 0), brushRad, 235);
   }
 
   if (SEGMENT.check3) {                                  // check3=Erupt adds unpredictable central geyser
     int32_t surge = (int32_t)perlin8(900, (uint16_t)(st->timeQ8 >> 1)) - 128;
     if (surge > 32) {                                    // erupt during high Perlin crests
-      int32_t vy = -((ctx.velMagQ8 * (205 + (surge - 32) * 3)) >> 8);
-      int32_t vx = (((int32_t)perlin8(1100, tBoil) - 128) * (ctx.velMagQ8 >> 2)) >> 7;
-      int32_t gx = ctx.cx + ((((int32_t)perlin8(1300, tMove) - 128) * (ctx.cols * 20)) >> 7);
-      nsInjectQ8(ctx, gx, maxY, vx, vy, SEGMENT.color_from_palette((uint8_t)(basePal + 32), false, PALETTE_SOLID_WRAP, 0), (rad8 * 5) >> 2, 245);
+      int32_t vy = -((ctx.baseVelQ8 * (205 + (surge - 32) * 3)) >> 8);
+      int32_t vx = (((int32_t)perlin8(1100, tBoil) - 128) * (ctx.baseVelQ8 >> 2)) >> 7;
+      int32_t gx = ctx.centerX + ((((int32_t)perlin8(1300, tMove) - 128) * (ctx.cols * 20)) >> 7);
+      nsInjectFluid(ctx, gx, maxY, vx, vy, SEGMENT.color_from_palette((uint8_t)(palOffset + 32), false, PALETTE_SOLID_WRAP, 0), (brushRad * 5) >> 2, 245);
     }
   }
-  nsStepSolver(ctx, st, SEGMENT.custom1, SEGMENT.custom2);
+  nsStepFluid(ctx, st, SEGMENT.custom1, SEGMENT.custom2);
 }
 static const char _data_FX_MODE_NS_LAVA_CAULDRON[] PROGMEM =
   "NS Lava Cauldron@Speed,Heat,Visc,Fade,Burners,Walls,Convect,Erupt;!,!;!;2;sx=130,ix=175,c1=68,c3=14,o1=1,o2=1,o3=0";
