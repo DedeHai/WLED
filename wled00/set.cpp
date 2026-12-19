@@ -223,8 +223,7 @@ void handleSettingsSet(AsyncWebServerRequest *request, byte subPage)
     if (request->hasArg(F("SBM"))) {
       int sbm = request->arg(F("SBM")).toInt();
       if (sbm >= 0 && sbm <= 2 && (uint8_t)sbm != segBufMode) {
-        segBufMode = (uint8_t)sbm;
-        strip.reallocateSegmentBuffers();
+        strip.reallocateSegmentBuffers((uint8_t)sbm);
       }
     }
     uint8_t cctBlending = request->arg(F("CB")).toInt();

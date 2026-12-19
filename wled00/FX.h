@@ -590,39 +590,29 @@ class Segment {
 
     inline static void addUsedSegmentData(int len) { Segment::_usedSegmentData = max(0, int(Segment::_usedSegmentData) + len); }  // clamp negative results to 0
 
+    static inline uint32_t pixelAllocFlags(uint8_t mode = segBufMode) {
+      return BFRALLOC_PREFER_PSRAM | (mode == 0 ? BFRALLOC_NOBYTEACCESS : 0);
+    }
     inline SegPixel *getPixels() const                              { return pixels; }
     void ensureWhiteBuffer() const;
+  public:
+    // Particle effects keep this side buffer synchronized with packed pixel storage.
+    void clearWhiteBuffer() const;
+    void fadeWhiteBuffer(uint8_t scale, uint32_t phInv) const;
+  protected:
+    void setPixelColorRawPacked(unsigned i, uint32_t c) const;
+    uint32_t getPixelColorRawPacked(unsigned i) const;
     inline void     setPixelColorRaw(unsigned i, uint32_t c) const  {
-      writeSegPixel(pixels, i, c);
-      if (segBufMode != 0) {
-        const uint8_t w = W(c);
-        if (w) { if (!pixelsW) ensureWhiteBuffer(); if (pixelsW) pixelsW[i] = w; }
-        else if (pixelsW) pixelsW[i] = 0;
-      }
+      if (segBufMode == 0) { reinterpret_cast<uint32_t*>(pixels)[i] = c; return; }
+      setPixelColorRawPacked(i, c);
     }
     inline uint32_t getPixelColorRaw(unsigned i) const              {
-      uint32_t c = readSegPixel(pixels, i);
-      if (pixelsW) c |= uint32_t(pixelsW[i]) << 24;
-      return c;
+      if (segBufMode == 0) return reinterpret_cast<const uint32_t*>(pixels)[i];
+      return getPixelColorRawPacked(i);
     };
   #ifndef WLED_DISABLE_2D
-    inline void     setPixelColorXYRaw(unsigned x, unsigned y, uint32_t c) const  {
-      auto XY = [](unsigned X, unsigned Y){ return X + Y*Segment::vWidth(); };
-      const unsigned idx = XY(x, y);
-      writeSegPixel(pixels, idx, c);
-      if (segBufMode != 0) {
-        const uint8_t w = W(c);
-        if (w) { if (!pixelsW) ensureWhiteBuffer(); if (pixelsW) pixelsW[idx] = w; }
-        else if (pixelsW) pixelsW[idx] = 0;
-      }
-    }
-    inline uint32_t getPixelColorXYRaw(unsigned x, unsigned y) const              {
-      auto XY = [](unsigned X, unsigned Y){ return X + Y*Segment::vWidth(); };
-      const unsigned idx = XY(x, y);
-      uint32_t c = readSegPixel(pixels, idx);
-      if (pixelsW) c |= uint32_t(pixelsW[idx]) << 24;
-      return c;
-    };
+    inline void     setPixelColorXYRaw(unsigned x, unsigned y, uint32_t c) const  { setPixelColorRaw(x + y * Segment::vWidth(), c); }
+    inline uint32_t getPixelColorXYRaw(unsigned x, unsigned y) const              { return getPixelColorRaw(x + y * Segment::vWidth()); }
   #endif
     void resetIfRequired();         // sets all SEGENV variables to 0 and clears data buffer
 
@@ -680,7 +670,7 @@ class Segment {
     {
       DEBUGFX_PRINTF_P(PSTR("-- Creating segment: %p [%d,%d:%d,%d]\n"), this, (int)start, (int)stop, (int)startY, (int)stopY);
       // allocate render buffer (always entire segment), prefer PSRAM if DRAM is running low. Note: impact on FPS with PSRAM buffer is low (<2% with QSPI PSRAM)
-      pixels = static_cast<SegPixel*>(allocate_buffer(length() * segPixelBytes(), BFRALLOC_PREFER_PSRAM | BFRALLOC_NOBYTEACCESS | BFRALLOC_CLEAR));
+      pixels = static_cast<SegPixel*>(allocate_buffer(length() * segPixelBytes(), pixelAllocFlags() | BFRALLOC_CLEAR));
       if (!pixels) {
         DEBUGFX_PRINTLN(F("!!! Not enough RAM for pixel buffer !!!"));
         extern byte errorFlag;
@@ -698,7 +688,17 @@ class Segment {
     Segment& operator= (Segment &&orig) noexcept; // move assignment
 
 #ifdef WLED_DEBUG
-    size_t getSize() const { return sizeof(Segment) + (data?_dataLen:0) + (name?strlen(name):0) + (_t?sizeof(Transition):0) + (pixels?length()*sizeof(uint32_t):0); }
+    size_t getSize() const {
+      size_t s = sizeof(Segment) + (data ? _dataLen : 0) + (name ? strlen(name) : 0) + (_t ? sizeof(Transition) : 0)
+               + (pixels ? length() * segPixelBytes() : 0) + (pixelsW ? length() : 0);
+    #ifndef WLED_DISABLE_MODIFIERS
+      if (mods) {
+        s += modCnt * sizeof(SegMod);
+        for (uint8_t i = 0; i < modCnt; i++) s += mods[i].history ? mods[i].historyLen * sizeof(uint32_t) : 0;
+      }
+    #endif
+      return s;
+    }
 #endif
 
     inline bool     getOption(uint8_t n)   const { return ((options >> n) & 0x01); }
@@ -1071,7 +1071,7 @@ class WS2812FX {
     inline void resume()                                      { _suspend = false; }   // will resume strip.service() execution
 
     void restartRuntime();
-    void reallocateSegmentBuffers();
+    void reallocateSegmentBuffers(uint8_t newMode = segBufMode);
     void setTransitionMode(bool start);
 
     bool checkSegmentAlignment() const;

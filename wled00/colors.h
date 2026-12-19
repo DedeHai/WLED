@@ -370,7 +370,7 @@ static inline __attribute__((always_inline)) void adjust_color(CRGBW& rgb, int32
 // Runtime-configurable segment pixel buffer format.
 //   0 = RGBW   (4 B/px, uint32_t, lossless)
 //   1 = RGB    (3 B/px, packed {b, g, r})
-//   2 = RGB565 (2 B/px, uint16_t, fastest/smallest on ESP8266)
+//   2 = RGB565 (2 B/px, uint16_t, smallest RAM footprint)
 extern uint8_t segBufMode;
 using SegPixel = uint8_t;
 

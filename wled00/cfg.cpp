@@ -196,8 +196,13 @@ bool deserializeConfig(JsonObject doc, bool fromFS) {
   CJSON(strip.correctWB, hw_led["cct"]);
   CJSON(strip.cctFromRgb, hw_led[F("cr")]);
   CJSON(cctICused, hw_led[F("ic")]);
-  CJSON(segBufMode, hw_led[F("sbm")]);
-  if (segBufMode > 2) segBufMode = 0;
+  uint8_t newSegBufMode = segBufMode;
+  CJSON(newSegBufMode, hw_led[F("sbm")]);
+  if (newSegBufMode > 2) newSegBufMode = 0;
+  if (newSegBufMode != segBufMode) {
+    if (strip.getSegmentsNum() > 0) strip.reallocateSegmentBuffers(newSegBufMode);
+    else segBufMode = newSegBufMode;
+  }
   uint8_t cctBlending = hw_led[F("cb")] | Bus::getCCTBlend();
   Bus::setCCTBlend(cctBlending);
   unsigned targetFPS = hw_led["fps"] | WLED_FPS;

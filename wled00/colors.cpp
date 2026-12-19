@@ -826,23 +826,23 @@ static void mulMatrix3x3Vec3(const float m[3][3], const float v[3], float out[3]
   for (int i = 0; i < 3; i++) out[i] = m[i][0]*v[0] + m[i][1]*v[1] + m[i][2]*v[2];
 }
 
-static float poly3(const float c[4], float u) {
-  return ((c[0] * u + c[1]) * u + c[2]) * u + c[3];
+static float poly3_P(const float c[4], float u) {
+  return ((pgm_read_float(&c[0]) * u + pgm_read_float(&c[1])) * u + pgm_read_float(&c[2])) * u + pgm_read_float(&c[3]);
 }
 
 // black body xy chromaticity (Kim et al. cubic spline approximation)
 static void kelvinToXY(float kelvin, float &x, float &y) {
-  static const float xCoeff[2][4] = {
+  static const float xCoeff[2][4] PROGMEM = {
     { -0.2661239f, -0.2343589f, 0.8776956f, 0.179910f },
     { -3.0258469f,  2.1070379f, 0.2226347f, 0.240390f }
   };
-  static const float yCoeff[2][4] = {
+  static const float yCoeff[2][4] PROGMEM = {
     { -0.9549476f, -1.37418593f, 2.09137015f, -0.16748867f },
     {  3.0817580f, -5.87338670f, 3.75112997f, -0.37001483f }
   };
   const int hi = kelvin >= 4000.0f ? 1 : 0;
-  x = poly3(xCoeff[hi], 1000.0f / kelvin);
-  y = poly3(yCoeff[hi], x);
+  x = poly3_P(xCoeff[hi], 1000.0f / kelvin);
+  y = poly3_P(yCoeff[hi], x);
 }
 
 [[gnu::noinline]] static void xyYToXYZ(float x, float y, float Y, float out[3]) {
@@ -865,12 +865,15 @@ bool colorCalInit(ColorCalState &state, const ColorCalConfig &config, bool use16
     if (!calDecodeLut16) return false;
     WLEDGamma::calcGammaTable(applyGamma ? gammaCorrectVal : 1.0f);
   }
-  static const float ledPrimaries[3][3] = {
+  static const float ledPrimariesP[3][3] PROGMEM = {
     { LED_R_X, LED_R_Y, (float)LED_R_MCD },
     { LED_G_X, LED_G_Y, (float)LED_G_MCD },
     { LED_B_X, LED_B_Y, (float)LED_B_MCD }
   };
-  static const float d65White[3] = { 0.9504700f, 1.0000001f, 1.0888300f }; // sRGB white
+  static const float d65WhiteP[3] PROGMEM = { 0.9504700f, 1.0000001f, 1.0888300f }; // sRGB white
+  float ledPrimaries[3][3], d65White[3];
+  memcpy_P(ledPrimaries, ledPrimariesP, sizeof(ledPrimaries));
+  memcpy_P(d65White, d65WhiteP, sizeof(d65White));
   float ledToXYZ[3][3], xyzToLed[3][3], whiteDrive[3];
   for (int c = 0; c < 3; c++) {
     float xyz[3]; xyYToXYZ(ledPrimaries[c][0], ledPrimaries[c][1], ledPrimaries[c][2], xyz);
@@ -882,7 +885,9 @@ bool colorCalInit(ColorCalState &state, const ColorCalConfig &config, bool use16
   if (whiteDrive[2] > maxWD) maxWD = whiteDrive[2];
   const float whiteScale = 1.0f / maxWD;
 
-  static const float srgbXY[3][2] = {{.64f,.33f},{.30f,.60f},{.15f,.06f}};
+  static const float srgbXYP[3][2] PROGMEM = {{.64f,.33f},{.30f,.60f},{.15f,.06f}};
+  float srgbXY[3][2];
+  memcpy_P(srgbXY, srgbXYP, sizeof(srgbXY));
   const uint8_t corr[3] = { config.corrR, config.corrG, config.corrB };
   float srcNorm[3][3], srcNormInv[3][3], srcWhite[3], srcToXYZ[3][3];
   for (int c = 0; c < 3; c++) {
@@ -979,12 +984,13 @@ static void updateCctTint(const ColorCalState &state, int16_t cctValue, ColorCal
   if (key < 0) { calCct.tintGain[0] = calCct.tintGain[1] = calCct.tintGain[2] = 256; return; }
   const uint16_t kW = state.config->kWarm, kC = state.config->kCool;
   const float k = (key >= 1900) ? (float)key : (kC > kW ? kW + (float)key * (kC - kW) * (1.0f / 255.0f) : (float)kW);
-  static const float xyzToSrgb[3][3] = {
+  static const float xyzToSrgbP[3][3] PROGMEM = {
     {  3.2404542f, -1.5371385f, -0.4985314f },
     { -0.9692660f,  1.8760108f,  0.0415560f },
     {  0.0556434f, -0.2040259f,  1.0572252f }
   };
-  float x, y, xyz[3], rgb[3];
+  float xyzToSrgb[3][3], x, y, xyz[3], rgb[3];
+  memcpy_P(xyzToSrgb, xyzToSrgbP, sizeof(xyzToSrgb));
   kelvinToXY(k, x, y);
   xyYToXYZ(x, y, 1.0f, xyz);
   mulMatrix3x3Vec3(xyzToSrgb, xyz, rgb);
@@ -1048,7 +1054,7 @@ static inline uint32_t max3u(uint32_t a, uint32_t b, uint32_t c) {
 }
 
 // 5-bit reciprocal seed for x in [1, 2) in Q8 (<<7 -> Q15), refined by 1 Newton-Raphson step (~0.03% max error)
-static const uint8_t calRecip5[32] = {
+static const uint8_t calRecip5[32] PROGMEM = {
   252, 245, 237, 231, 224, 218, 213, 207, 202, 197, 193, 188, 184, 180, 176, 172,
   169, 165, 162, 159, 156, 153, 150, 148, 145, 142, 140, 138, 135, 133, 131, 129
 };
@@ -1060,7 +1066,7 @@ static inline uint32_t computeVividScale(uint32_t maxIn, uint32_t luma, uint32_t
   if (cap && luma && luma * 65535u > cap * peak) { num = (cap * maxIn) >> 16; den = luma; }
   const unsigned lz = (unsigned)__builtin_clz(den); // den in [1..65535] -> lz in [16..31]
   const uint32_t d16 = den << (lz - 16);            // normalized to [32768..65535] (Q15)
-  const uint32_t r0 = (uint32_t)calRecip5[(d16 >> 10) & 31u] << 7;
+  const uint32_t r0 = (uint32_t)pgm_read_byte(&calRecip5[(d16 >> 10) & 31u]) << 7;
   const uint32_t r1 = (r0 * (65536u - ((d16 * r0) >> 15))) >> 15;
   uint32_t k = (num * r1) >> (34u - lz);            // (num << 12) / den
   if (k > 65535u) k = 65535u;
@@ -1136,7 +1142,7 @@ WLED_O2_ATTR uint32_t colorCalApply8(ColorCalState &state, uint32_t color, uint8
 }
 
 void colorCalApplyPwm(ColorCalState &state, uint32_t color, int16_t cctValue, float pwmBri, ColorCalMode mode, unsigned *duty) {
-  if (!state.gainsValid) prepareChannelGains(state, 255);
+  if (!state.gainsValid || state.lastBri != 255) prepareChannelGains(state, 255);
   const float scale = pwmBri * (1.0f / 65535.0f); // 16-bit linear channel -> PWM duty
   const uint16_t *gain = state.channelGain;
   updateCctTint(state, cctValue, mode);

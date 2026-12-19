@@ -992,8 +992,14 @@ void *allocate_buffer(size_t size, uint32_t type) {
     buffer = p_malloc(size); // use PSRAM if available, fall back to DRAM if not (safeguard for boards without PSRAM #5629)
   buffer = validateFreeHeap(buffer);
   #endif
-  if (buffer && (type & BFRALLOC_CLEAR))
-    memset(buffer, 0, size); // clear allocated buffer
+  if (buffer && (type & BFRALLOC_CLEAR)) {
+    if (type & BFRALLOC_NOBYTEACCESS) {
+      uint32_t *p = static_cast<uint32_t*>(buffer);
+      for (size_t i = 0, n = size / sizeof(uint32_t); i < n; i++) p[i] = 0;
+    } else {
+      memset(buffer, 0, size); // clear allocated buffer
+    }
+  }
   /*
   #if !defined(ESP8266) && defined(WLED_DEBUG)
   if (buffer) {

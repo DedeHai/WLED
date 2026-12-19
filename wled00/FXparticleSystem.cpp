@@ -18,6 +18,7 @@
 static int32_t calcForce_dv(const int8_t force, uint8_t &counter);
 static bool checkBoundsAndWrap(int32_t &position, const int32_t max, const int32_t particleradius, const bool wrap); // returns false if out of bounds by more than particleradius
 static uint32_t fast_color_scaleAdd(const uint32_t c1, const uint32_t c2, uint8_t scale = 255); // fast and accurate color adding with scaling (scales c2 before adding)
+static void fadeOrClearParticleBuffer(SegPixel *buf, uint32_t count, uint8_t motionBlur, uint32_t call, bool isSegBuf);
 #endif
 
 #ifndef WLED_DISABLE_PARTICLESYSTEM2D
@@ -574,18 +575,8 @@ void ParticleSystem2D::render() {
     blend = LINEARBLEND_NOWRAP;
   }
 
-  if (motionBlur) { // motion-blurring active
-    for (int32_t y = 0; y <= maxYpixel; y++) {
-      int index = y * (maxXpixel + 1);
-      for (int32_t x = 0; x <= maxXpixel; x++) {
-        writeSegPixel(framebuffer, index, fast_color_scale(readSegPixel(framebuffer, index), motionBlur)); // note: could skip if only globalsmear is active but usually they are both active and scaling is fast enough
-        index++;
-      }
-    }
-  }
-  else { // no blurring: clear buffer
-    memset(framebuffer, 0, (maxXpixel+1) * (maxYpixel+1) * segPixelBytes());
-  }
+  const uint32_t pxCount = (uint32_t)(maxXpixel + 1) * (uint32_t)(maxYpixel + 1);
+  fadeOrClearParticleBuffer(framebuffer, pxCount, motionBlur, SEGMENT.call, framebuffer == SEGMENT.getPixels());
 
   // go over particles and render them to the buffer
   for (uint32_t i = 0; i < usedParticles; i++) {
@@ -1435,14 +1426,8 @@ void ParticleSystem1D::render() {
     blend = LINEARBLEND_NOWRAP;
   }
 
-  if (motionBlur) { // blurring active
-    for (int32_t x = 0; x <= maxXpixel; x++) {
-      writeSegPixel(framebuffer, x, fast_color_scale(readSegPixel(framebuffer, x), motionBlur));
-    }
-  }
-  else { // no blurring: clear buffer
-    memset(framebuffer, 0, (maxXpixel+1) * segPixelBytes());
-  }
+  const uint32_t pxCount = (uint32_t)(maxXpixel + 1);
+  fadeOrClearParticleBuffer(framebuffer, pxCount, motionBlur, SEGMENT.call, framebuffer == SEGMENT.getPixels());
 
   // go over particles and render them to the buffer
   for (uint32_t i = 0; i < usedParticles; i++) {
@@ -1470,16 +1455,24 @@ void ParticleSystem1D::render() {
   // add background color
   CRGBW bg_color = SEGCOLOR(1);
   if (bg_color > 0) { //if not black
-    for (int32_t i = 0; i <= maxXpixel; i++) {
-      writeSegPixel(framebuffer, i, fast_color_scaleAdd(readSegPixel(framebuffer, i), bg_color));
+    if (bg_color.w && framebuffer == SEGMENT.getPixels()) {
+      for (int32_t i = 0; i <= maxXpixel; i++) {
+        const uint32_t c = SEGMENT.getPixelColorRaw(i);
+        const uint32_t w = min<uint32_t>(255u, W(c) + bg_color.w) << 24;
+        SEGMENT.setPixelColorRaw(i, fast_color_scaleAdd(c, bg_color) | w);
+      }
+    } else {
+      for (int32_t i = 0; i <= maxXpixel; i++) {
+        writeSegPixel(framebuffer, i, fast_color_scaleAdd(readSegPixel(framebuffer, i), bg_color));
+      }
     }
   }
 #ifndef WLED_DISABLE_2D
   // transfer local buffer to segment if using 1D->2D mapping
   if (SEGMENT.is2D() && SEGMENT.map1D2D) {
+    const uint32_t bgW = uint32_t(bg_color.w) << 24;
     for (int x = 0; x <= maxXpixel; x++) {
-    //for (int x = 0; x < SEGMENT.vLength(); x++) {
-      SEGMENT.setPixelColor(x, readSegPixel(framebuffer, x)); // this applies the mapping
+      SEGMENT.setPixelColor(x, readSegPixel(framebuffer, x) | bgW); // this applies the mapping
     }
   }
 #endif
@@ -1773,7 +1766,7 @@ void ParticleSystem1D::updatePSpointers(bool isadvanced) {
 #ifndef WLED_DISABLE_2D
   if (SEGMENT.is2D() && SEGMENT.map1D2D) {
     framebuffer = reinterpret_cast<SegPixel *>(sources + numSources); // use local framebuffer for 1D->2D mapping
-    PSdataEnd = reinterpret_cast<uint8_t *>(framebuffer + SEGMENT.maxMappingLength()); // pointer to first available byte after the PS for FX additional data
+    PSdataEnd = reinterpret_cast<uint8_t *>(framebuffer + SEGMENT.maxMappingLength() * sizeof(uint32_t)); // matches allocateParticleSystemMemory1D (4-byte aligned)
   }
   else
 #endif
@@ -1832,12 +1825,7 @@ bool allocateParticleSystemMemory1D(const uint32_t numparticles, const uint32_t 
   requiredmemory += additionalbytes;
   if (isadvanced)
     requiredmemory += sizeof(PSadvancedParticle1D) * numparticles;
-  bool ok = SEGMENT.allocateData(requiredmemory);
-  DEBUG_PRINTF_P(PSTR("[PS1D] try n=%u src=%u adv=%d req=%uB used=%u/%u free=%u maxBlk=%u ok=%d\n"),
-    (unsigned)numparticles, (unsigned)numsources, (int)isadvanced, (unsigned)requiredmemory,
-    (unsigned)Segment::getUsedSegmentData(), (unsigned)MAX_SEGMENT_DATA,
-    (unsigned)getFreeHeapSize(), (unsigned)getContiguousFreeHeap(), (int)ok);
-  return ok;
+  return SEGMENT.allocateData(requiredmemory);
 }
 
 // initialize Particle System, allocate additional bytes if needed (pointer to those bytes can be read from particle system class: PSdataEnd)
@@ -1939,6 +1927,38 @@ static uint32_t fast_color_scaleAdd(const uint32_t c1, const uint32_t c2, const 
         g = (g * scale_factor) & MASK_G;
     }
     return rb | g;
+}
+
+static void fadeOrClearParticleBuffer(SegPixel *buf, uint32_t count, uint8_t motionBlur, uint32_t call, bool isSegBuf) {
+  if (motionBlur) {
+    const uint32_t phInv = 255U - ((call * 157U) & 0xFFU);
+    if (segBufMode == 2) {
+      uint16_t *p = reinterpret_cast<uint16_t*>(buf);
+      for (uint32_t i = 0; i < count; i++) {
+        uint16_t v = p[i];
+        if (!v) continue;
+        const uint32_t r5 = (((v >> 11) & 0x1Fu) * motionBlur + phInv) >> 8;
+        const uint32_t g6 = (((v >> 5)  & 0x3Fu) * motionBlur + phInv) >> 8;
+        const uint32_t b5 = (( v        & 0x1Fu) * motionBlur + phInv) >> 8;
+        p[i] = (uint16_t)((r5 << 11) | (g6 << 5) | b5);
+      }
+      if (isSegBuf) SEGMENT.fadeWhiteBuffer(motionBlur, phInv);
+    } else if (segBufMode == 0) {
+      uint32_t *p = reinterpret_cast<uint32_t*>(buf);
+      for (uint32_t i = 0; i < count; i++) p[i] = fast_color_scale(p[i], motionBlur);
+    } else {
+      for (uint32_t i = 0; i < count; i++) writeSegPixel(buf, i, fast_color_scale(readSegPixel(buf, i, 1), motionBlur), 1);
+      if (isSegBuf) SEGMENT.fadeWhiteBuffer(motionBlur, phInv);
+    }
+  } else {
+    if (segBufMode == 0) {
+      uint32_t *p = reinterpret_cast<uint32_t*>(buf);
+      for (uint32_t i = 0; i < count; i++) p[i] = 0;
+    } else {
+      memset(buf, 0, count * segPixelBytes());
+      if (isSegBuf) SEGMENT.clearWhiteBuffer();
+    }
+  }
 }
 
 #endif  // !(defined(WLED_DISABLE_PARTICLESYSTEM2D) && defined(WLED_DISABLE_PARTICLESYSTEM1D))

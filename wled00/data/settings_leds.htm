@@ -458,7 +458,7 @@
 		function getMem(t, n) {
 			if (isAna(t)) return 5;	// analog
 			let len = parseInt(d.Sf["LC"+n].value) + parseInt(d.Sf["SL"+n].value);
-			let pbfr = len * (4 + (segPxB || 4)); // pixel buffers: global buffer + segment buffer
+			let pbfr = len * (3 + (segPxB || 4)); // pixel buffers: physMap (3 B/px) + segment buffer
 			let ch = getChannels(t, n);
 
 			let mem = 0;
@@ -1126,6 +1126,7 @@ Swap: <select id="xw${s}" name="XW${s}">
 						});
 						d.getElementsByName("MA")[0].value    = l.maxpwr;
 						d.getElementsByName("ABL")[0].checked = l.maxpwr > 0;
+						if (l.sbm !== undefined) { d.Sf.SBM.value = l.sbm; segPxB = [4,3,2][+l.sbm] || 4; }
 						checkSi();
 					}
 					if(c.hw.com) {
@@ -1487,7 +1488,7 @@ Swap: <select id="xw${s}" name="XW${s}">
 		<select name="SBM" onchange="segPxB=([4,3,2][+this.value]||4);UI()">
 			<option value=0>RGBW (4 B/px, lossless)</option>
 			<option value=1>RGB (3 B/px + lazy W)</option>
-			<option value=2>RGB565 (2 B/px + lazy W, fastest)</option>
+			<option value=2>RGB565 (2 B/px + lazy W, least RAM)</option>
 		</select><br>
 		<div id="wc">
 			Global override for Auto-calculate white:

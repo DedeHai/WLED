@@ -484,21 +484,6 @@ void Bus::updateFromBuffer(const PullPixelContext &ctx) {
 void BusDigital::updateFromBuffer(const PullPixelContext &ctx) {
   if (!_valid || !_busPtr || _len == 0) return;
 
-#ifdef WLED_DEBUG
-  struct PullTimer {
-    uint32_t t0 = micros();
-    uint16_t len;
-    ~PullTimer() {
-      static uint32_t acc = 0, cnt = 0;
-      acc += (micros() - t0);
-      if (++cnt >= 100) {
-        DEBUG_PRINTF_P(PSTR("[PERF] updateFromBuffer(%u px, %u B/px): %lu us avg\n"), len, (unsigned)segPixelBytes(), (unsigned long)(acc / cnt));
-        acc = 0; cnt = 0;
-      }
-    }
-  } _pullTimer{ micros(), _len };
-#endif
-
   _colorSum = 0;
   const uint16_t len = _len;
   const uint16_t start = _start;
@@ -632,7 +617,7 @@ void BusDigital::updateFromBuffer(const PullPixelContext &ctx) {
           uint16_t p = 0;
           for (; p < p0; ++p, busPix += busStep) _busPtr->setPixelColor(busPix, 0, 0);
           for (; p < p1; ++p, busPix += busStep, src += srcByteStep) {
-            const uint32_t c = readSegPixel(src, 0);
+            const uint32_t c = readSegPixel(src, 0, pl.pixelMode);
             if ((c & 0x00FFFFFFu) == 0) { _busPtr->setPixelColor(busPix, 0, 0); continue; }
             uint8_t r, g, b;
             encodeRgb3(c, lut, effScale, r, g, b);
@@ -657,7 +642,6 @@ void BusDigital::updateFromBuffer(const PullPixelContext &ctx) {
       const uint8_t*  __restrict__ busOwner   = pEnd ? (ctx.physOwner + start) : nullptr;
       const uint16_t* __restrict__ busIdx     = pEnd ? (ctx.physIdx + start) : nullptr;
       const SegPixel* const* __restrict__ segPixels  = ctx.segPixels;
-      const uint8_t*  const* __restrict__ segPixelsW = ctx.segPixelsW;
       const uint8_t*  __restrict__ segPixelModes = ctx.segPixelModes;
       const uint8_t*  __restrict__ segOpacity = ctx.segOpacity;
       const bool allOpaque = ctx.allOpaque;
@@ -667,7 +651,6 @@ void BusDigital::updateFromBuffer(const PullPixelContext &ctx) {
         if (owner < PHYS_SEG_BLACK) {
           const uint8_t mode = segPixelModes ? segPixelModes[owner] : segBufMode;
           c = readSegPixel(segPixels[owner], busIdx[p], mode);
-          if (segPixelsW && segPixelsW[owner]) c |= uint32_t(segPixelsW[owner][busIdx[p]]) << 24;
           if (!allOpaque) {
             const uint8_t op = segOpacity[owner];
             if (op == 0) { out[0] = 0; out[1] = 0; out[2] = 0; continue; }
@@ -1724,7 +1707,6 @@ void BusHub75Matrix::updateFromBuffer(const PullPixelContext &ctx) {
   const uint8_t*  __restrict__ busOwner   = pEnd ? (ctx.physOwner + start) : nullptr;
   const uint16_t* __restrict__ busIdx     = pEnd ? (ctx.physIdx + start) : nullptr;
   const SegPixel* const* __restrict__ segPixels  = ctx.segPixels;
-  const uint8_t*  const* __restrict__ segPixelsW = ctx.segPixelsW;
   const uint8_t*  __restrict__ segPixelModes = ctx.segPixelModes;
   const uint8_t*  __restrict__ segOpacity = ctx.segOpacity;
   const bool allOpaque = ctx.allOpaque;
@@ -1734,7 +1716,6 @@ void BusHub75Matrix::updateFromBuffer(const PullPixelContext &ctx) {
     if (owner < PHYS_SEG_BLACK) {
       const uint8_t mode = segPixelModes ? segPixelModes[owner] : segBufMode;
       uint32_t c = readSegPixel(segPixels[owner], busIdx[p], mode);
-      if (segPixelsW && segPixelsW[owner]) c |= uint32_t(segPixelsW[owner][busIdx[p]]) << 24;
       if (!allOpaque) {
         const uint8_t op = segOpacity[owner];
         if (op == 0) return 0;
@@ -2302,9 +2283,14 @@ void Bus::updateColorCal() {
   _cal = nullptr;
   if (!_valid || !_hasRgb || !(isDigital() || isPWM())) return;
   if (_gColorCalEn) {
+    const bool alreadyInit = (_gCal != nullptr && _gCal->config == &_gColorCalCfg);
     if (!_gCal) _gCal = new (std::nothrow) ColorCalState();
-    if (_gCal && (_gCal->config != &_gColorCalCfg || isPWM())) {
-      if (!colorCalInit(*_gCal, _gColorCalCfg, isPWM())) { delete _gCal; _gCal = nullptr; }
+    if (_gCal && (!alreadyInit || isPWM())) {
+      if (!colorCalInit(*_gCal, _gColorCalCfg, isPWM())) {
+        // Keep _gCal alive if earlier buses already reference it; leave this bus uncalibrated.
+        if (!alreadyInit) { delete _gCal; _gCal = nullptr; }
+        return;
+      }
     }
     _cal = _gCal;
   } else if (_colorCalEn) {

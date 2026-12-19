@@ -78,11 +78,54 @@ Segment::~Segment() {
   p_free(pixelsW);
 }
 
+static inline void clearPixels32(uint32_t *dst, size_t count) {
+  for (size_t i = 0; i < count; i++) dst[i] = 0;
+}
+
+static inline void copyPixels32(uint32_t *dst, const uint32_t *src, size_t count) {
+  for (size_t i = 0; i < count; i++) dst[i] = src[i];
+}
+
 void Segment::ensureWhiteBuffer() const {
   if (pixelsW || segBufMode == 0) return;
   const size_t len = length();
   if (len == 0) return;
   pixelsW = static_cast<uint8_t*>(allocate_buffer(len, BFRALLOC_PREFER_PSRAM | BFRALLOC_CLEAR));
+}
+
+void Segment::clearWhiteBuffer() const {
+  if (pixelsW) memset(pixelsW, 0, length());
+}
+
+void Segment::fadeWhiteBuffer(uint8_t scale, uint32_t phInv) const {
+  if (!pixelsW) return;
+  for (size_t i = 0, n = length(); i < n; i++) {
+    if (pixelsW[i]) pixelsW[i] = (uint8_t)((pixelsW[i] * scale + phInv) >> 8);
+  }
+}
+
+void Segment::setPixelColorRawPacked(unsigned i, uint32_t c) const {
+  if (segBufMode == 2) {
+    reinterpret_cast<uint16_t*>(pixels)[i] = packRGB565(c);
+  } else {
+    uint8_t *p = pixels + i * 3;
+    p[0] = uint8_t(c); p[1] = uint8_t(c >> 8); p[2] = uint8_t(c >> 16);
+  }
+  const uint8_t w = W(c);
+  if (w) { if (!pixelsW) ensureWhiteBuffer(); if (pixelsW) pixelsW[i] = w; }
+  else if (pixelsW) pixelsW[i] = 0;
+}
+
+uint32_t Segment::getPixelColorRawPacked(unsigned i) const {
+  uint32_t c;
+  if (segBufMode == 2) {
+    c = unpackRGB565(reinterpret_cast<const uint16_t*>(pixels)[i]);
+  } else {
+    const uint8_t *p = pixels + i * 3;
+    c = (uint32_t(p[2]) << 16) | (uint32_t(p[1]) << 8) | uint32_t(p[0]);
+  }
+  if (pixelsW) c |= uint32_t(pixelsW[i]) << 24;
+  return c;
 }
 
 // copy constructor
@@ -101,10 +144,11 @@ Segment::Segment(const Segment &orig) {
 #endif
   if (!stop) return;  // nothing to do if segment is inactive/invalid
   if (orig.pixels) {
-    // allocate pixel buffer: prefer IRAM/PSRAM
-    pixels = static_cast<SegPixel*>(allocate_buffer(orig.length() * segPixelBytes(), BFRALLOC_PREFER_PSRAM | BFRALLOC_NOBYTEACCESS));
+    // allocate pixel buffer: prefer IRAM (RGBW only) / PSRAM
+    pixels = static_cast<SegPixel*>(allocate_buffer(orig.length() * segPixelBytes(), pixelAllocFlags()));
     if (pixels) {
-      memcpy(pixels, orig.pixels, segPixelBytes() * orig.length());
+      if (segBufMode == 0) copyPixels32(reinterpret_cast<uint32_t*>(pixels), reinterpret_cast<const uint32_t*>(orig.pixels), orig.length());
+      else memcpy(pixels, orig.pixels, segPixelBytes() * orig.length());
       if (orig.pixelsW) {
         pixelsW = static_cast<uint8_t*>(allocate_buffer(orig.length(), BFRALLOC_PREFER_PSRAM));
         if (pixelsW) memcpy(pixelsW, orig.pixelsW, orig.length());
@@ -154,7 +198,11 @@ Segment& Segment::operator= (const Segment &orig) {
     pixelsW = nullptr;
     // copy source
     memcpy((void*)this, (void*)&orig, sizeof(Segment));
-    // erase pointers to allocated data
+    // erase pointers to allocated data so early returns or OOM cannot double-free
+    name = nullptr;
+    _t = nullptr;
+    pixels = nullptr;
+    pixelsW = nullptr;
     data = nullptr;
     _dataLen = 0;
 #ifndef WLED_DISABLE_MODIFIERS
@@ -164,10 +212,11 @@ Segment& Segment::operator= (const Segment &orig) {
     if (!stop) return *this;  // nothing to do if segment is inactive/invalid
     // copy source data
     if (orig.pixels) {
-      // allocate pixel buffer: prefer IRAM/PSRAM
-      pixels = static_cast<SegPixel*>(allocate_buffer(orig.length() * segPixelBytes(), BFRALLOC_PREFER_PSRAM | BFRALLOC_NOBYTEACCESS));
+      // allocate pixel buffer: prefer IRAM (RGBW only) / PSRAM
+      pixels = static_cast<SegPixel*>(allocate_buffer(orig.length() * segPixelBytes(), pixelAllocFlags()));
       if (pixels) {
-        memcpy(pixels, orig.pixels, segPixelBytes() * orig.length());
+        if (segBufMode == 0) copyPixels32(reinterpret_cast<uint32_t*>(pixels), reinterpret_cast<const uint32_t*>(orig.pixels), orig.length());
+        else memcpy(pixels, orig.pixels, segPixelBytes() * orig.length());
         if (orig.pixelsW) {
           pixelsW = static_cast<uint8_t*>(allocate_buffer(orig.length(), BFRALLOC_PREFER_PSRAM));
           if (pixelsW) memcpy(pixelsW, orig.pixelsW, orig.length());
@@ -197,6 +246,7 @@ Segment& Segment::operator= (Segment &&orig) noexcept {
     clearMods();
     deallocateData(); // free old runtime data
     p_free(pixels);   // free old pixel buffer
+    p_free(pixelsW);  // free old lazy white buffer
     // move source data
     memcpy((void*)this, (void*)&orig, sizeof(Segment));
     orig.name = nullptr;
@@ -284,8 +334,11 @@ void Segment::resetIfRequired() {
     else memset(data, 0, _dataLen);  // can prevent heap fragmentation
     DEBUG_PRINTF_P(PSTR("-- Segment %p reset, data cleared\n"), this);
   }
-  if (pixels) memset(pixels, 0, length() * segPixelBytes()); // clear pixel buffer
-  if (pixelsW) { p_free(pixelsW); pixelsW = nullptr; } // release lazy white buffer on effect reset
+  if (pixels) {
+    if (segBufMode == 0) clearPixels32(reinterpret_cast<uint32_t*>(pixels), length());
+    else memset(pixels, 0, length() * segPixelBytes());
+  }
+  if (pixelsW) { strip.invalidateStateCache(); p_free(pixelsW); pixelsW = nullptr; } // release lazy white buffer on effect reset
   freeModBufs();
   step = 0; call = 0; aux0 = 0; aux1 = 0;
   reset = false;
@@ -728,7 +781,7 @@ void Segment::setGeometry(uint16_t i1, uint16_t i2, uint8_t grp, uint8_t spc, ui
     p_free(pixels);
     p_free(pixelsW);
     pixelsW = nullptr;
-    pixels = static_cast<SegPixel*>(allocate_buffer(length() * segPixelBytes(), BFRALLOC_PREFER_PSRAM | BFRALLOC_NOBYTEACCESS));
+    pixels = static_cast<SegPixel*>(allocate_buffer(length() * segPixelBytes(), pixelAllocFlags()));
     if (!pixels) {
       DEBUGFX_PRINTLN(F("!!! Not enough RAM for pixel buffer !!!"));
       errorFlag = ERR_NORAM_PX;
@@ -1265,7 +1318,33 @@ void Segment::refreshLightCapabilities() const {
  */
 void Segment::fill(uint32_t c) const {
   if (!isActive()) return; // not active
-  for (unsigned i = 0; i < length(); i++) setPixelColorRaw(i,c); // always fill all pixels (blending will take care of grouping, spacing and clipping)
+  const size_t len = length();
+  if (segBufMode == 0) {
+    uint32_t *px = reinterpret_cast<uint32_t*>(pixels);
+    for (size_t i = 0; i < len; i++) px[i] = c;
+    return;
+  }
+  if (segBufMode == 2) {
+    uint16_t *px = reinterpret_cast<uint16_t*>(pixels);
+    const uint16_t packed = packRGB565(c);
+    if (packed == 0) memset(px, 0, len * sizeof(uint16_t));
+    else for (size_t i = 0; i < len; i++) px[i] = packed;
+  } else {
+    const uint8_t b = B(c), g = G(c), r = R(c);
+    if ((c & 0x00FFFFFFu) == 0) {
+      memset(pixels, 0, len * 3);
+    } else {
+      uint8_t *p = pixels;
+      for (size_t i = 0; i < len; i++, p += 3) { p[0] = b; p[1] = g; p[2] = r; }
+    }
+  }
+  const uint8_t w = W(c);
+  if (w) {
+    if (!pixelsW) ensureWhiteBuffer();
+    if (pixelsW) memset(pixelsW, w, len);
+  } else if (pixelsW) {
+    memset(pixelsW, 0, len);
+  }
 }
 
 // AI: below section was generated by an AI
@@ -1329,6 +1408,50 @@ static uint32_t applyHueTailCutoff(uint32_t c, uint8_t visFloor, uint8_t visFloo
  * fading is highly dependant on frame rate (higher frame rates, faster fading)
  * each frame will fade at max 9% or as little as 0.8%
  */
+// Fade an RGB565 buffer directly in 5/6/5 channel space with frame-phase rounding so small fade steps
+// are not trapped by 8->5/6-bit truncation.
+static void fadeToBlackRGB565(uint16_t *px, uint8_t *pxW, size_t len, uint32_t scale, uint32_t phInv, uint8_t visFloor, uint8_t visFloor2) {
+  for (size_t i = 0; i < len; i++) {
+    uint16_t v = px[i];
+    const uint8_t w = pxW ? pxW[i] : 0;
+    if (v) {
+      const uint32_t r5 = (((v >> 11) & 0x1Fu) * scale + phInv) >> 8;
+      const uint32_t g6 = (((v >> 5)  & 0x3Fu) * scale + phInv) >> 8;
+      const uint32_t b5 = (( v        & 0x1Fu) * scale + phInv) >> 8;
+      v = (uint16_t)((r5 << 11) | (g6 << 5) | b5);
+      if (v && !w && visFloor2 && applyHueTailCutoff(unpackRGB565(v), visFloor, visFloor2) == 0) v = 0;
+      px[i] = v;
+    }
+    if (w) pxW[i] = (uint8_t)((w * scale + phInv) >> 8);
+  }
+}
+
+static void fadeToTargetRGB565(uint16_t *px, uint8_t *pxW, size_t len, uint32_t target, uint8_t blend, uint32_t ph) {
+  const uint16_t target565 = packRGB565(target);
+  const uint32_t tr5 = (target565 >> 11) & 0x1Fu;
+  const uint32_t tg6 = (target565 >> 5)  & 0x3Fu;
+  const uint32_t tb5 =  target565        & 0x1Fu;
+  const uint8_t  tw  = W(target);
+  auto stepCh = [blend, ph](uint32_t c, uint32_t t) -> uint32_t {
+    if (t > c) return c + (((t - c) * blend + ph) >> 8);
+    if (c > t) return c - (((c - t) * blend + ph) >> 8);
+    return c;
+  };
+  for (size_t i = 0; i < len; i++) {
+    uint16_t v = px[i];
+    if (v != target565) {
+      const uint32_t r5 = stepCh((v >> 11) & 0x1Fu, tr5);
+      const uint32_t g6 = stepCh((v >> 5)  & 0x3Fu, tg6);
+      const uint32_t b5 = stepCh( v        & 0x1Fu, tb5);
+      px[i] = (uint16_t)((r5 << 11) | (g6 << 5) | b5);
+    }
+    if (pxW) {
+      const uint8_t w = pxW[i];
+      if (w != tw) pxW[i] = (uint8_t)stepCh(w, tw);
+    }
+  }
+}
+
 void Segment::fade_out(uint8_t rate) const {
   if (!isActive()) return; // not active
   rate = (256-rate) >> 1;                                    // map 0..255 -> 128..0 (higher rate = smaller divisor)
@@ -1337,8 +1460,6 @@ void Segment::fade_out(uint8_t rate) const {
   if (mappedRate >= 256U) { fill(target); return; }          // 100% fade completes in a single frame
   const uint8_t blend = (uint8_t)mappedRate;
   const uint32_t ph = (call * PHASE_GOLDEN_STEP) & 0xFFU;    // evenly distributed 0..255 rounding phase per frame (avoids stuttering)
-  const uint32_t ph2 = ph | (ph << 16);                      // replicate phase into both 16-bit SWAR lanes
-  const uint32_t phInv2 = 0x00FF00FFu - ph2;                 // complement (255 - ph) per lane for falling-channel floor rounding
   uint8_t visFloor = 0, visFloor2 = 0;
   const bool toBlack = (target == 0);
   if (toBlack) {
@@ -1346,12 +1467,34 @@ void Segment::fade_out(uint8_t rate) const {
     computeFadeVisFloors(effBri, visFloor, visFloor2);       // sRGB thresholds for bus PWM 0 and PWM <= 1
   }
   const size_t rlength = rawLength();                        // calculate only once
+  if (segBufMode == 2) {
+    if (toBlack) {
+      fadeToBlackRGB565(reinterpret_cast<uint16_t*>(pixels), pixelsW, rlength, 256U - blend, 255U - ph, visFloor, visFloor2);
+    } else {
+      if (W(target) && !pixelsW) ensureWhiteBuffer();
+      fadeToTargetRGB565(reinterpret_cast<uint16_t*>(pixels), pixelsW, rlength, target, blend, ph);
+    }
+    return;
+  }
+  const uint32_t ph2 = ph | (ph << 16);                      // replicate phase into both 16-bit SWAR lanes
+  const uint32_t phInv2 = 0x00FF00FFu - ph2;                 // complement (255 - ph) per lane for falling-channel floor rounding
+  if (segBufMode == 0) {
+    uint32_t *px = reinterpret_cast<uint32_t*>(pixels);
+    for (size_t j = 0; j < rlength; j++) {
+      uint32_t color = px[j];
+      if (color == target) continue;
+      color = color_blend_smooth(color, target, blend, blend, ph2, phInv2);
+      if (toBlack) color = applyHueTailCutoff(color, visFloor, visFloor2);
+      px[j] = color;
+    }
+    return;
+  }
   for (unsigned j = 0; j < rlength; j++) {
-    uint32_t color = getPixelColorRaw(j);
+    uint32_t color = getPixelColorRawPacked(j);
     if (color == target) continue;                           // already at target color
     color = color_blend_smooth(color, target, blend, blend, ph2, phInv2); // proportional phase-rounded step toward target
     if (toBlack) color = applyHueTailCutoff(color, visFloor, visFloor2);  // snap distorted 1-PWM tail pixels to black
-    setPixelColorRaw(j, color);
+    setPixelColorRawPacked(j, color);
   }
 }
 
@@ -1359,6 +1502,13 @@ void Segment::fade_out(uint8_t rate) const {
 void Segment::fadeToSecondaryBy(uint8_t fadeBy) const {
   if (!isActive() || fadeBy == 0) return;   // optimization - no scaling to apply
   const size_t rlength = rawLength();  // calculate only once
+  if (segBufMode == 2) {
+    const uint32_t target = colors[1];
+    if (W(target) && !pixelsW) ensureWhiteBuffer();
+    const uint32_t ph = (call * PHASE_GOLDEN_STEP) & 0xFFU;
+    fadeToTargetRGB565(reinterpret_cast<uint16_t*>(pixels), pixelsW, rlength, target, fadeBy, ph);
+    return;
+  }
   for (unsigned i = 0; i < rlength; i++) setPixelColorRaw(i, color_blend(getPixelColorRaw(i), colors[1], fadeBy));
 }
 
@@ -1368,18 +1518,33 @@ void Segment::fadeToBlackBy(uint8_t fadeBy) const {
   if (fadeBy == 255) { fill(BLACK); return; }                // full fade clears immediately
   const uint32_t scale = 256U - fadeBy;                      // remaining brightness factor (1..255 out of 256)
   const uint32_t ph = (call * PHASE_GOLDEN_STEP) & 0xFFU;    // evenly distributed 0..255 rounding phase per frame (avoids stuttering)
-  const uint32_t phInv2 = (255U - ph) * 0x00010001u;         // (255 - ph) in both 16-bit lanes: c - floor((c*fadeBy+ph)/256) == floor((c*scale+255-ph)/256)
   uint8_t visFloor, visFloor2;
   const uint8_t effBri = (uint8_t)(((unsigned)strip.getBrightness() * currentBri()) >> 8); // combined master * segment brightness
   computeFadeVisFloors(effBri, visFloor, visFloor2);         // sRGB thresholds for bus PWM 0 and PWM <= 1
   const size_t rlength = rawLength();                        // calculate only once
+  if (segBufMode == 2) {
+    fadeToBlackRGB565(reinterpret_cast<uint16_t*>(pixels), pixelsW, rlength, scale, 255U - ph, visFloor, visFloor2);
+    return;
+  }
+  const uint32_t phInv2 = (255U - ph) * 0x00010001u;         // (255 - ph) in both 16-bit lanes: c - floor((c*fadeBy+ph)/256) == floor((c*scale+255-ph)/256)
+  if (segBufMode == 0) {
+    uint32_t *px = reinterpret_cast<uint32_t*>(pixels);
+    for (size_t i = 0; i < rlength; i++) {
+      uint32_t c = px[i];
+      if (!c) continue;
+      uint32_t rb = ((( c       & 0x00FF00FFu) * scale + phInv2) >> 8) &  0x00FF00FFu;
+      uint32_t wg = ((((c >> 8) & 0x00FF00FFu) * scale + phInv2))      & ~0x00FF00FFu;
+      px[i] = applyHueTailCutoff(rb | wg, visFloor, visFloor2);
+    }
+    return;
+  }
   for (unsigned i = 0; i < rlength; i++) {
-    uint32_t c = getPixelColorRaw(i);
+    uint32_t c = getPixelColorRawPacked(i);
     if (!c) continue;                                        // already black
     uint32_t rb = ((( c       & 0x00FF00FFu) * scale + phInv2) >> 8) &  0x00FF00FFu; // scale R & B lanes with phase rounding
     uint32_t wg = ((((c >> 8) & 0x00FF00FFu) * scale + phInv2))      & ~0x00FF00FFu; // scale W & G lanes (kept shifted <<8)
     c = applyHueTailCutoff(rb | wg, visFloor, visFloor2);    // recombine channels and snap distorted 1-PWM tail to black
-    setPixelColorRaw(i, c);
+    setPixelColorRawPacked(i, c);
   }
 }
 // AI: end
@@ -1889,12 +2054,15 @@ static bool segHasLocalMods(const Segment &s) {
 }
 
 void WS2812FX::freeAllModBufs() {
+  const bool locked = lockRenderState(20);
+  _stateCacheValid = false;
+  _stackBufValid = false;
   for (Segment &seg : _segments) seg.freeModBufs();
   freeModBuf(_modScratch, _modScratchLen);
   freeModBuf(_modTransformScratch, _modTransformScratchLen);
   freeModBuf(_stackBuf, _stackBufLen);
   if (_stackCCT) { p_free(_stackCCT); _stackCCT = nullptr; _stackCCTLen = 0; }
-  _stackBufValid = false;
+  if (locked) unlockRenderState();
 }
 
 // copy segment, formerly copy Segment FX
@@ -3093,6 +3261,8 @@ void WS2812FX::show() {
               runCopyMod(seg, i, *cm, true, _stackBuf, totalLen);
             }
           }
+          // Refresh lazy white-buffer pointer in case a lower-stack or deferred MOD_COPY allocated seg.pixelsW
+          states[sIdx].pixelsW = seg.pixelsW;
           bool hasLocalMods = false, hasStackMods = false;
           if (seg.mods && seg.modCnt) {
             for (uint8_t mi = 0; mi < seg.modCnt; mi++) {
@@ -3110,7 +3280,7 @@ void WS2812FX::show() {
           if (totalScratch > 0 && allocateModBuf(_modScratch, _modScratchLen, totalScratch)) {
             if (totalScratch > maxScratch) maxScratch = totalScratch;
             if (segLen > 0) {
-              if (segBufMode == 0) memcpy(_modScratch, seg.pixels, segLen * sizeof(uint32_t));
+              if (segBufMode == 0) copyPixels32(_modScratch, reinterpret_cast<const uint32_t*>(seg.pixels), segLen);
               else for (uint32_t p = 0; p < segLen; p++) _modScratch[p] = seg.getPixelColorRaw(p);
               applyModifiers(seg, false, diff, _modScratch, segLen, needsTransformScratch);
               states[sIdx].pixels = reinterpret_cast<const SegPixel*>(_modScratch);
@@ -3120,7 +3290,7 @@ void WS2812FX::show() {
             }
             if (segOLen > 0) {
               uint32_t *oldScratch = _modScratch + segLen;
-              if (segBufMode == 0) memcpy(oldScratch, segO->pixels, segOLen * sizeof(uint32_t));
+              if (segBufMode == 0) copyPixels32(oldScratch, reinterpret_cast<const uint32_t*>(segO->pixels), segOLen);
               else for (uint32_t p = 0; p < segOLen; p++) oldScratch[p] = segO->getPixelColorRaw(p);
               applyModifiers(*segO, false, diff, oldScratch, segOLen, needsTransformScratch);
               states[sIdx].pixelsO = reinterpret_cast<const SegPixel*>(oldScratch);
@@ -3150,8 +3320,8 @@ void WS2812FX::show() {
         else if (maxScratch < _modScratchLen) allocateModBuf(_modScratch, _modScratchLen, maxScratch, true);
         if (!needsTransformScratch) freeModBuf(_modTransformScratch, _modTransformScratchLen);
 
-        // Push composited stack buffer to buses via forward physical mapping
-        BusManager::clearPixels(_length);
+        // Push composited stack buffer to buses via forward physical mapping (preserve sacrificial _skip status LEDs)
+        BusManager::blank();
         const int oldCCT = Bus::getCCT();
         if (cctFromRgb) BusManager::setSegmentCCT(-1);
         else if (!_stackCCT) BusManager::setSegmentCCT(uniformCCTVal, correctWB);
@@ -3257,7 +3427,7 @@ void WS2812FX::show() {
                 if (scratchCursor + segLen <= _modScratchLen) {
                   uint32_t *slice = _modScratch + scratchCursor;
                   scratchCursor += segLen;
-                  if (segBufMode == 0) memcpy(slice, seg.pixels, segLen * sizeof(uint32_t));
+                  if (segBufMode == 0) copyPixels32(slice, reinterpret_cast<const uint32_t*>(seg.pixels), segLen);
                   else for (uint32_t p = 0; p < segLen; p++) slice[p] = seg.getPixelColorRaw(p);
                   applyModifiers(seg, false, diff, slice, segLen, needsTransformScratch);
                   modPx[i] = reinterpret_cast<const SegPixel*>(slice);
@@ -3268,7 +3438,7 @@ void WS2812FX::show() {
                 if (scratchCursor + segOLen <= _modScratchLen) {
                   uint32_t *oldSlice = _modScratch + scratchCursor;
                   scratchCursor += segOLen;
-                  if (segBufMode == 0) memcpy(oldSlice, segO->pixels, segOLen * sizeof(uint32_t));
+                  if (segBufMode == 0) copyPixels32(oldSlice, reinterpret_cast<const uint32_t*>(segO->pixels), segOLen);
                   else for (uint32_t p = 0; p < segOLen; p++) oldSlice[p] = segO->getPixelColorRaw(p);
                   applyModifiers(*segO, false, diff, oldSlice, segOLen, needsTransformScratch);
                   modOldPx[i] = reinterpret_cast<const SegPixel*>(oldSlice);
@@ -3304,7 +3474,7 @@ void WS2812FX::show() {
         uint8_t segOpacity[MAX_NUM_SEGMENTS];
         uint8_t segCCT[MAX_NUM_SEGMENTS];
         buildFrameStates(states, _renderBufCap, segPixels, segPixelsW, segOpacity, segCCT, numActive, uniformCCT, uniformCCTVal, allOpaque, modPx, modOldPx);
-        for (size_t i = 0; i < _segments.size(); i++) segPixelModes[i] = modPx[i] ? 0 : segBufMode;
+        for (uint8_t a = 0; a < numActive; a++) segPixelModes[a] = states[a].pixelsMode;
 #else
         buildFrameStates(states, _renderBufCap, nullptr, nullptr, nullptr, nullptr, numActive, uniformCCT, uniformCCTVal, allOpaque, modPx, modOldPx);
 #endif
@@ -3743,13 +3913,26 @@ void WS2812FX::setRange(uint16_t i, uint16_t i2, uint32_t col) {
 }
 
 // AI: below section was generated by an AI
-void WS2812FX::reallocateSegmentBuffers() {
+void WS2812FX::reallocateSegmentBuffers(uint8_t newMode) {
+  const bool wasSuspended = _suspend;
+  if (!wasSuspended) {
+    suspend();
+    waitForIt();
+  }
+  segBufMode = (newMode <= 2) ? newMode : 0;
   invalidateStateCache();
+#ifndef WLED_DISABLE_MODIFIERS
+  freeAllModBufs();
+#endif
   const size_t pxBytes = segPixelBytes(segBufMode);
+  const uint32_t allocFlags = Segment::pixelAllocFlags(segBufMode) | BFRALLOC_CLEAR;
   // Phase 1: stop transitions, free old pixel/white buffers and large effect data BEFORE
   // allocating new buffers (prevents heap fragmentation and avoids memset() on old smaller size).
   for (Segment &seg : _segments) {
     seg.stopTransition();
+#ifdef WLED_ENABLE_GIF
+    endImagePlayback(&seg);
+#endif
     seg.freeModBufs();
     seg.deallocateData();
     p_free(seg.pixels);
@@ -3763,13 +3946,14 @@ void WS2812FX::reallocateSegmentBuffers() {
   for (Segment &seg : _segments) {
     const size_t len = seg.length();
     if (len == 0) continue;
-    seg.pixels = static_cast<SegPixel*>(allocate_buffer(len * pxBytes, BFRALLOC_PREFER_PSRAM | BFRALLOC_NOBYTEACCESS | BFRALLOC_CLEAR));
+    seg.pixels = static_cast<SegPixel*>(allocate_buffer(len * pxBytes, allocFlags));
     if (!seg.pixels) {
       DEBUGFX_PRINTLN(F("!!! Not enough RAM for pixel buffer !!!"));
       errorFlag = ERR_NORAM_PX;
       seg.stop = 0;
     }
   }
+  if (!wasSuspended) resume();
 }
 // AI: end
 
@@ -3780,7 +3964,7 @@ void WS2812FX::printSize() {
   for (const Segment &seg : _segments) size += seg.getSize();
   DEBUG_PRINTF_P(PSTR("Segments: %d -> %u/%dB\n"), _segments.size(), size, Segment::getUsedSegmentData());
   for (const Segment &seg : _segments) DEBUG_PRINTF_P(PSTR("  Seg: %d,%d [A=%d, 2D=%d, RGB=%d, W=%d, CCT=%d]\n"), seg.width(), seg.height(), seg.isActive(), seg.is2D(), seg.hasRGB(), seg.hasWhite(), seg.isCCT());
-  DEBUG_PRINTF_P(PSTR("Modes: %d\n"), (int)getModeCount());
+  DEBUG_PRINTF_P(PSTR("Effects: %u builtin (PROGMEM), %u custom (%uB)\n"), (unsigned)MODE_COUNT, (unsigned)_customModes.size(), (unsigned)(_customModes.capacity()*sizeof(CustomMode)));
 #ifndef WLED_DISABLE_PHYSMAP
   const uint32_t physMapBytesPerPixel = sizeof(*_physOwner) + sizeof(*_physIdx);
   DEBUG_PRINTF_P(PSTR("PhysMap: %u*%d=%uB\n"), physMapBytesPerPixel, (int)_physMapLen, _physMapLen*physMapBytesPerPixel);
