@@ -102,6 +102,7 @@ static inline uint32_t segblend(uint8_t blendMode, uint32_t t, uint32_t b) {
     default: return segblend_slow(blendMode, t, b);
   }
 }
+void adjust_color(CRGBW& rgb, int32_t hueShift, int32_t satChange,int32_t valueChange);
 
 [[gnu::hot, gnu::pure]] uint32_t ColorFromPalette(const CRGBPalette16 &pal, unsigned index, uint8_t brightness = (uint8_t)255U, TBlendType blendType = LINEARBLEND);
 CRGBPalette16 generateHarmonicRandomPalette(const CRGBPalette16 &basepalette);

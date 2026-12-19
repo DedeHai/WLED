@@ -79,12 +79,12 @@ function tooltip(cont=null) {
 	});
 };
 // sequential loading of external resources (JS or CSS) with retry, calls init() when done
-function loadResources(files, init) {
-	let i = 0;
+function loadResources(files, init, retries = 10) {
+	let i = 0, tries = 0;
 	const loadNext = () => {
 		if (i >= files.length) {
+			d.documentElement.style.visibility = 'visible'; // make page visible after all files are loaded if it was hidden (prevent ugly display)
 			if (init) {
-				d.documentElement.style.visibility = 'visible'; // make page visible after all files are loaded if it was hidden (prevent ugly display)
 				d.readyState === 'complete' ? init() : window.addEventListener('load', init);
 			}
 			return;
@@ -102,8 +102,10 @@ function loadResources(files, init) {
 			el.src = file;
 			d.head.appendChild(el);
 		}
-		el.onload = () => {	loadNext(); };
+		el.onload = () => { tries = 0; loadNext(); };
 		el.onerror = () => {
+			el.remove();
+			if (isCSS && ++tries > retries) { tries = 0; loadNext(); return; } // don't block page visibility/init forever if CSS stays unavailable
 			i--; // load this file again
 			setTimeout(loadNext, 100);
 		};
@@ -346,7 +348,7 @@ function makePinSelect(name, flags) {
 
 		let pInfo = d.pinsData && d.pinsData.find(p => p.p === j);
 		let used = j > -1 && pInfo && pInfo.a && j !== v;
-		let txt = j === -1 ? "unused" : `${j}`;
+		let txt = j === -1 ? ((flags & 4) && (!d.adc || d.adc.length === 0) ? "A0" : "unused") : `${j}`; // show A0 for analog pin on ESP8266
 		if (used) txt += ` (${getOwnerName(pInfo.o, pInfo.t, pInfo.n)})`;
 		// if (j > -1 && d.ro_gpio && d.ro_gpio.includes(j)) txt += " (R/O)"; // read only pins  note: removed as pin is not shown for outputs
 

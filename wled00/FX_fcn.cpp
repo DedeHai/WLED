@@ -53,6 +53,10 @@ uint16_t      Segment::_lastPaletteChange = 0; // in seconds; perhaps it should 
 uint16_t      Segment::_lastPaletteBlend  = 0; // in millis
 
 bool     Segment::_modeBlend = false;
+uint16_t Segment::_clipStart = 0;
+uint16_t Segment::_clipStop = 0;
+uint8_t  Segment::_clipStartY = 0;
+uint8_t  Segment::_clipStopY = 1;
 
 Segment::~Segment() {
   #ifdef WLED_DEBUG
@@ -1635,7 +1639,7 @@ void WS2812FX::service() {
 #ifndef WLED_DISABLE_MODIFIERS
         if (!seg.hasMod(MOD_COPY)) {        // no need to render anything if copy is active (done in show())
 #endif
-          _mode[seg.mode]();                // run new/current mode (needed for bri workaround)
+          getModeFn(seg.mode)();            // run new/current mode (needed for bri workaround)
           seg.call++;
 #ifndef WLED_DISABLE_MODIFIERS
         }
@@ -1652,7 +1656,7 @@ void WS2812FX::service() {
 #ifndef WLED_DISABLE_MODIFIERS
           if (!segO->hasMod(MOD_COPY)) {    // no need to render anything if copy is active (done in show())
 #endif
-            _mode[segO->mode]();              // run old mode (needed for bri workaround; semaphore!!)
+            getModeFn(segO->mode)();          // run old mode (needed for bri workaround; semaphore!!)
             segO->call++;                     // increment old mode run counter
 #ifndef WLED_DISABLE_MODIFIERS
           }

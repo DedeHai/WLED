@@ -544,6 +544,9 @@ class Segment {
     static CRGBPalette16 _newRandomPalette;   // target random palette
     static uint16_t      _lastPaletteChange;  // last random palette change time (in seconds)
     static uint16_t      _lastPaletteBlend;   // last random palette morph step (in millis(), 16 bit)
+    // clipping rectangle used for blending
+    static uint16_t      _clipStart, _clipStop;
+    static uint8_t       _clipStartY, _clipStopY;
     static bool          _modeBlend;          // mode/effect blending semaphore
 
     // transition data, holds values during transition (76 bytes/28 bytes)
@@ -601,6 +604,7 @@ class Segment {
     void handleTransition();                // handles transition progress and ends transitions when completed
     inline static uint16_t invertProgress(uint16_t prog) { return 0xFFFFU - prog; };
     inline static void modeBlend(bool blend)  { Segment::_modeBlend = blend; }  // for isPreviousMode()
+    inline static void setClippingRect(int startX, int stopX, int startY = 0, int stopY = 1) { _clipStart = startX; _clipStop = stopX; _clipStartY = startY; _clipStopY = stopY; };
     inline static bool isPreviousMode()       { return Segment::_modeBlend; }    // needed for determining CCT/opacity during non-TRANSITION_FADE transition
 
     static void handleRandomPalette();
@@ -659,7 +663,22 @@ class Segment {
     Segment(const Segment &orig); // copy constructor
     Segment(Segment &&orig) noexcept; // move constructor
 
-    ~Segment();
+    ~Segment() {
+      #ifdef WLED_DEBUG
+      DEBUGFX_PRINTF_P(PSTR("-- Destroying segment: %p [%d,%d:%d,%d]"), this, (int)start, (int)stop, (int)startY, (int)stopY);
+      if (name) DEBUGFX_PRINTF_P(PSTR(" %s (%p)"), name, name);
+      if (data) DEBUGFX_PRINTF_P(PSTR(" %u->(%p)"), _dataLen, data);
+      DEBUGFX_PRINTF_P(PSTR(" T[%p]"), _t);
+      DEBUGFX_PRINTLN();
+      #endif
+      clearName();
+      stopTransition();   // deallocate "_t" (transition) and with it "_segOld" note: _segOld has _t=null, see copy constructor
+      #ifdef WLED_ENABLE_GIF
+      endImagePlayback(this);
+      #endif
+      deallocateData();
+      p_free(pixels);
+    }
 
     Segment& operator= (const Segment &orig); // copy assignment
     Segment& operator= (Segment &&orig) noexcept; // move assignment
@@ -757,6 +776,7 @@ class Segment {
     inline void setPixelColor(float i, uint8_t r, uint8_t g, uint8_t b, uint8_t w = 0, bool aa = true) const { setPixelColor(i, RGBW32(r,g,b,w), aa); }
     inline void setPixelColor(float i, CRGB c, bool aa = true) const                                         { setPixelColor(i, RGBW32(c.r,c.g,c.b,0), aa); }
     #endif
+    [[gnu::hot]] bool isPixelClipped(int i, uint8_t style) const;
     [[gnu::hot]] uint32_t getPixelColor(int i) const;
     // 1D support functions (some implement 2D as well)
     void blur(uint8_t, bool smear = false) const;
@@ -803,6 +823,7 @@ class Segment {
     inline void setPixelColorXY(float x, float y, byte r, byte g, byte b, byte w = 0, bool aa = true) const { setPixelColorXY(x, y, RGBW32(r,g,b,w), aa); }
     inline void setPixelColorXY(float x, float y, CRGB c, bool aa = true) const                             { setPixelColorXY(x, y, RGBW32(c.r,c.g,c.b,0), aa); }
     #endif
+    [[gnu::hot]] bool isPixelXYClipped(int x, int y, uint8_t style) const;
     [[gnu::hot]] uint32_t getPixelColorXY(int x, int y) const;
     // 2D support functions
     inline void blendPixelColorXY(uint16_t x, uint16_t y, uint32_t color, uint8_t blend) const { setPixelColorXY(x, y, color_blend(getPixelColorXY(x,y), color, blend)); }
@@ -839,6 +860,7 @@ class Segment {
     inline void setPixelColorXY(float x, float y, byte r, byte g, byte b, byte w = 0, bool aa = true) { setPixelColor(x, RGBW32(r,g,b,w), aa); }
     inline void setPixelColorXY(float x, float y, CRGB c, bool aa = true) const     { setPixelColor(x, RGBW32(c.r,c.g,c.b,0), aa); }
     #endif
+    inline bool isPixelXYClipped(int x, int y, uint8_t style)                     { return isPixelClipped(x, style); }
     inline uint32_t getPixelColorXY(int x, int y)                                 { return getPixelColor(x); }
     inline void blendPixelColorXY(uint16_t x, uint16_t y, uint32_t c, uint8_t blend) { blendPixelColor(x, c, blend); }
     inline void blendPixelColorXY(uint16_t x, uint16_t y, CRGB c, uint8_t blend)  { blendPixelColor(x, RGBW32(c.r,c.g,c.b,0), blend); }
@@ -932,23 +954,11 @@ class WS2812FX {
       _modeCount(MODE_COUNT),
       _segment_index(0),
       _mainSegment(0),
-#ifdef WLED_DISABLE_PHYSMAP
-      _invMappingTable(nullptr),
-      _invMappingSize(0),
-      _invMapPackedXY(false),
-#endif
-      _logicalLength(0),
-      _hasPanelGaps(false),
-      _hasCustomFileMap(false),
       customMappingSize(0),
       customMappingTable(nullptr),
       _lastShow(0),
       _lastServiceShow(0)
     {
-      _mode.reserve(_modeCount);     // allocate memory to prevent initial fragmentation (does not increase size())
-      _modeData.reserve(_modeCount); // allocate memory to prevent initial fragmentation (does not increase size())
-      if (_mode.capacity() <= 1 || _modeData.capacity() <= 1) _modeCount = 1; // memory allocation failed only show Solid
-      else setupEffectData();
     }
 
     ~WS2812FX() {
@@ -970,8 +980,7 @@ class WS2812FX {
       p_free(_stackCCT);
 #endif
       d_free(customMappingTable);
-      _mode.clear();
-      _modeData.clear();
+      _customModes.clear();
       _segments.clear();
 #ifndef WLED_DISABLE_2D
       panel.clear();
@@ -1012,12 +1021,12 @@ class WS2812FX {
     }
 
     void setRealtimePixelColor(unsigned i, uint32_t c);
-    void setPixelColor(unsigned n, uint32_t c) const; // paints absolute strip pixel with index n and color c
+    void setPixelColor(unsigned n, uint32_t c) const;          // paints absolute strip pixel with index n and color c
     inline void resetTimebase()                               { timebase = 0UL - millis(); }
     inline void setPixelColor(unsigned n, uint8_t r, uint8_t g, uint8_t b, uint8_t w = 0) const
                                                               { setPixelColor(n, RGBW32(r,g,b,w)); }
     inline void setPixelColor(unsigned n, CRGB c) const       { setPixelColor(n, c.red, c.green, c.blue); }
-    inline void fill(uint32_t c) const                        { if (c == BLACK) { BusManager::blank(); return; } for (size_t i = 0; i < getLengthTotal(); i++) setPixelColor(i, c); }
+    inline void fill(uint32_t c) const                        { for (size_t i = 0; i < getLengthTotal(); i++) setPixelColor(i, c); } // fill whole strip with color (inline)
     inline void trigger()                                     { _triggered = true; }  // Forces the next frame to be computed on all active segments.
     inline void setTransition(uint16_t t)                     { _transitionDur = t; } // sets transition time (in ms)
     inline void invalidateStateCache() const                  {
@@ -1083,9 +1092,8 @@ class WS2812FX {
     inline uint16_t getMinShowDelay() const { return MIN_FRAME_DELAY; }   // returns minimum amount of time strip.service() can be delayed (constant)
     inline uint16_t getLength() const       { return _length; }           // returns actual amount of LEDs on a strip (2D matrix may have less LEDs than W*H)
     inline uint16_t getTransition() const   { return _transitionDur; }    // returns currently set transition duration time (in ms)
-    uint16_t findPhysicalPixel(uint16_t logIdx) const;
     inline uint16_t getMappedPixelIndex(uint16_t index) const {           // convert logical address to physical
-      if (realtimeMode == REALTIME_MODE_INACTIVE || realtimeRespectLedMaps) return findPhysicalPixel(index);
+      if (index < customMappingSize && (realtimeMode == REALTIME_MODE_INACTIVE || realtimeRespectLedMaps)) index = customMappingTable[index];
       return index;
     };
 
@@ -1094,8 +1102,8 @@ class WS2812FX {
     uint32_t getPixelColorNoMap(unsigned n) const; // returns color of logical pixel n (ignores mapping table)
     inline uint32_t getLastShow() const             { return _lastShow; }                 // returns millis() timestamp of last strip.show() call
 
-    const char *getModeData(unsigned id = 0) const  { return (id && id < _modeCount) ? _modeData[id] : PSTR("Solid"); }
-    inline const char **getModeDataSrc()            { return &(_modeData[0]); }           // vectors use arrays for underlying data
+    const char *getModeData(unsigned id = 0) const;
+    const char **getModeDataSrc();
 
     Segment&        getSegment(unsigned id);
     inline Segment& getFirstSelectedSeg() { return _segments[getFirstSelectedSegId()]; }  // returns reference to first segment that is "selected"
@@ -1266,25 +1274,21 @@ class WS2812FX {
     bool _hasWhiteChannel ;
     bool _triggered;
 
-    uint8_t                  _modeCount;
-    std::vector<mode_ptr>    _mode;     // SRAM footprint: 4 bytes per element
-    std::vector<const char*> _modeData; // mode (effect) name and its slider control data array
+    struct CustomMode {
+      uint8_t     id;
+      mode_ptr    fcn;
+      const char *data;
+    };
+    mode_ptr getModeFn(unsigned id) const;
+
+    uint8_t                 _modeCount;
+    std::vector<CustomMode> _customModes; // only populated when usermods call addEffect(); built-in modes live in PROGMEM
 
     uint8_t _segment_index;
     uint8_t _mainSegment;
 
-#ifdef WLED_DISABLE_PHYSMAP
-    uint16_t* _invMappingTable;
-    uint16_t  _invMappingSize;
-    bool      _invMapPackedXY;
-#endif
-    uint16_t  _logicalLength;
-    bool      _hasPanelGaps;
-    bool      _hasCustomFileMap;
     uint16_t  customMappingSize;
     uint16_t* customMappingTable;
-    const SegRenderState* _frameStates = nullptr;
-    uint8_t               _frameNumActive = 0;
 
     unsigned long _lastShow;
     unsigned long _lastServiceShow;
