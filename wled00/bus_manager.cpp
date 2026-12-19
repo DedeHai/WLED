@@ -402,7 +402,7 @@ static const uint8_t* getBriGammaLut(uint16_t scale, const uint8_t* gt, uint16_t
     outCCT = pl.cct;
     if (pl.opacity == 0) continue;
     const int32_t pixIdx = (int32_t)x * pl.tx + (int32_t)y * pl.ty + pl.base;
-    uint32_t c_a = readSegPixel(pl.pixels, pixIdx);
+    uint32_t c_a = readSegPixel(pl.pixels, pixIdx, pl.pixelMode);
     if (pl.pixelsW) c_a |= uint32_t(pl.pixelsW[pixIdx]) << 24;
     if (pl.blendMode == 0 && pl.opacity == 255) {
       accum = c_a;
@@ -420,7 +420,8 @@ uint32_t PullPixelContext::pullPixel(uint16_t globalPix, uint8_t &outCCT) const 
   if (globalPix < physMapLen) {
     const uint8_t owner = physOwner[globalPix];
     if (owner < PHYS_SEG_BLACK) {
-      uint32_t c = readSegPixel(segPixels[owner], physIdx[globalPix]);
+      const uint8_t mode = segPixelModes ? segPixelModes[owner] : segBufMode;
+      uint32_t c = readSegPixel(segPixels[owner], physIdx[globalPix], mode);
       if (segPixelsW && segPixelsW[owner]) c |= uint32_t(segPixelsW[owner][physIdx[globalPix]]) << 24;
       if (!allOpaque) {
         const uint8_t op = segOpacity[owner];
@@ -581,7 +582,7 @@ void BusDigital::updateFromBuffer(const PullPixelContext &ctx) {
         const uint16_t activeLen = (p1 > p0) ? (p1 - p0) : 0;
         const uint8_t* const lut = getBriGammaLut(effScale, gt, activeLen);
         const int32_t srcStep = pl.tx;
-        const size_t pxB = segPixelBytes();
+        const size_t pxB = segPixelBytes(pl.pixelMode);
         const int32_t srcStart = (int32_t)(start + p0) * srcStep + pl.base;
         const SegPixel* __restrict__ src = activeLen ? (pl.pixels + (size_t)srcStart * pxB) : nullptr;
         const int32_t srcByteStep = srcStep * (int32_t)pxB;
@@ -597,7 +598,7 @@ void BusDigital::updateFromBuffer(const PullPixelContext &ctx) {
           }
           const int step = reversed ? -3 : 3;
           uint8_t* __restrict__ out = pixelData + (size_t)(reversed ? (skip + len - 1 - p0) : (skip + p0)) * 3;
-          const uint8_t bm = segBufMode;
+          const uint8_t bm = pl.pixelMode;
           if (bm == 2) {
             for (uint16_t p = 0; p < activeLen; ++p, out += step, src += srcByteStep) {
               const uint32_t c = unpackRGB565(*reinterpret_cast<const uint16_t*>(src));
@@ -657,13 +658,15 @@ void BusDigital::updateFromBuffer(const PullPixelContext &ctx) {
       const uint16_t* __restrict__ busIdx     = pEnd ? (ctx.physIdx + start) : nullptr;
       const SegPixel* const* __restrict__ segPixels  = ctx.segPixels;
       const uint8_t*  const* __restrict__ segPixelsW = ctx.segPixelsW;
+      const uint8_t*  __restrict__ segPixelModes = ctx.segPixelModes;
       const uint8_t*  __restrict__ segOpacity = ctx.segOpacity;
       const bool allOpaque = ctx.allOpaque;
       for (uint16_t p = 0; p < pEnd; ++p, out += step) {
         const uint8_t owner = busOwner[p];
         uint32_t c;
         if (owner < PHYS_SEG_BLACK) {
-          c = readSegPixel(segPixels[owner], busIdx[p]);
+          const uint8_t mode = segPixelModes ? segPixelModes[owner] : segBufMode;
+          c = readSegPixel(segPixels[owner], busIdx[p], mode);
           if (segPixelsW && segPixelsW[owner]) c |= uint32_t(segPixelsW[owner][busIdx[p]]) << 24;
           if (!allOpaque) {
             const uint8_t op = segOpacity[owner];
@@ -1720,14 +1723,18 @@ void BusHub75Matrix::updateFromBuffer(const PullPixelContext &ctx) {
     ? (uint16_t)std::min<uint32_t>(len, ctx.physMapLen - start) : 0;
   const uint8_t*  __restrict__ busOwner   = pEnd ? (ctx.physOwner + start) : nullptr;
   const uint16_t* __restrict__ busIdx     = pEnd ? (ctx.physIdx + start) : nullptr;
-  const uint32_t* const* __restrict__ segPixels  = ctx.segPixels;
+  const SegPixel* const* __restrict__ segPixels  = ctx.segPixels;
+  const uint8_t*  const* __restrict__ segPixelsW = ctx.segPixelsW;
+  const uint8_t*  __restrict__ segPixelModes = ctx.segPixelModes;
   const uint8_t*  __restrict__ segOpacity = ctx.segOpacity;
   const bool allOpaque = ctx.allOpaque;
   auto pull = [&](uint16_t p) -> uint32_t {
     if (p >= pEnd) return 0;
     const uint8_t owner = busOwner[p];
     if (owner < PHYS_SEG_BLACK) {
-      uint32_t c = segPixels[owner][busIdx[p]];
+      const uint8_t mode = segPixelModes ? segPixelModes[owner] : segBufMode;
+      uint32_t c = readSegPixel(segPixels[owner], busIdx[p], mode);
+      if (segPixelsW && segPixelsW[owner]) c |= uint32_t(segPixelsW[owner][busIdx[p]]) << 24;
       if (!allOpaque) {
         const uint8_t op = segOpacity[owner];
         if (op == 0) return 0;

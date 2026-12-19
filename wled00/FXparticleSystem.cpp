@@ -1832,7 +1832,12 @@ bool allocateParticleSystemMemory1D(const uint32_t numparticles, const uint32_t 
   requiredmemory += additionalbytes;
   if (isadvanced)
     requiredmemory += sizeof(PSadvancedParticle1D) * numparticles;
-  return(SEGMENT.allocateData(requiredmemory));
+  bool ok = SEGMENT.allocateData(requiredmemory);
+  DEBUG_PRINTF_P(PSTR("[PS1D] try n=%u src=%u adv=%d req=%uB used=%u/%u free=%u maxBlk=%u ok=%d\n"),
+    (unsigned)numparticles, (unsigned)numsources, (int)isadvanced, (unsigned)requiredmemory,
+    (unsigned)Segment::getUsedSegmentData(), (unsigned)MAX_SEGMENT_DATA,
+    (unsigned)getFreeHeapSize(), (unsigned)getContiguousFreeHeap(), (int)ok);
+  return ok;
 }
 
 // initialize Particle System, allocate additional bytes if needed (pointer to those bytes can be read from particle system class: PSdataEnd)

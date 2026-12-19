@@ -200,6 +200,19 @@ void stateUpdated(byte callMode) {
 void updateInterfaces(uint8_t callMode) {
   if (!interfaceUpdateCallMode || millis() - lastInterfaceUpdate < INTERFACE_UPDATE_COOLDOWN) return;
 
+#ifndef WLED_DISABLE_WEBSOCKETS
+  // Let pending effect resets allocate their runtime data before sending state.
+  if (!realtimeMode || realtimeOverride || (realtimeMode && useMainSegmentOnly)) {
+    for (uint8_t i = 0; i < strip.getSegmentsNum(); i++) {
+      Segment& seg = strip.getSegment(i);
+      if (seg.isActive() && seg.reset) {
+        strip.trigger();
+        return;
+      }
+    }
+  }
+#endif
+
   sendDataWs();
   lastInterfaceUpdate = millis();
   interfaceUpdateCallMode = CALL_MODE_INIT; //disable further updates

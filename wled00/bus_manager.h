@@ -114,6 +114,7 @@ static constexpr uint8_t  PHYS_SEG_COMPOSE = 65;
 struct SegPlan {
   const SegPixel* pixels;
   const uint8_t*  pixelsW;
+  uint8_t  pixelMode;
   int32_t  base;
   int32_t  tx;
   int32_t  ty;
@@ -128,6 +129,7 @@ struct PullPixelContext {
 #ifndef WLED_DISABLE_PHYSMAP
   const SegPixel* const* segPixels;
   const uint8_t*  const* segPixelsW;
+  const uint8_t*         segPixelModes;
   const uint8_t*         segOpacity;
   const uint8_t*         segCCT;
   const uint8_t*         physOwner;
