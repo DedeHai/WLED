@@ -75,6 +75,14 @@ Segment::~Segment() {
   clearMods();
   deallocateData();
   p_free(pixels);
+  p_free(pixelsW);
+}
+
+void Segment::ensureWhiteBuffer() const {
+  if (pixelsW || segBufMode == 0) return;
+  const size_t len = length();
+  if (len == 0) return;
+  pixelsW = static_cast<uint8_t*>(allocate_buffer(len, BFRALLOC_PREFER_PSRAM | BFRALLOC_CLEAR));
 }
 
 // copy constructor
@@ -86,6 +94,7 @@ Segment::Segment(const Segment &orig) {
   data = nullptr;
   _dataLen = 0;
   pixels = nullptr;
+  pixelsW = nullptr;
 #ifndef WLED_DISABLE_MODIFIERS
   mods = nullptr;
   modCnt = 0;
@@ -93,9 +102,13 @@ Segment::Segment(const Segment &orig) {
   if (!stop) return;  // nothing to do if segment is inactive/invalid
   if (orig.pixels) {
     // allocate pixel buffer: prefer IRAM/PSRAM
-    pixels = static_cast<uint32_t*>(allocate_buffer(orig.length() * sizeof(uint32_t), BFRALLOC_PREFER_PSRAM | BFRALLOC_NOBYTEACCESS));
+    pixels = static_cast<SegPixel*>(allocate_buffer(orig.length() * segPixelBytes(), BFRALLOC_PREFER_PSRAM | BFRALLOC_NOBYTEACCESS));
     if (pixels) {
-      memcpy(pixels, orig.pixels, sizeof(uint32_t) * orig.length());
+      memcpy(pixels, orig.pixels, segPixelBytes() * orig.length());
+      if (orig.pixelsW) {
+        pixelsW = static_cast<uint8_t*>(allocate_buffer(orig.length(), BFRALLOC_PREFER_PSRAM));
+        if (pixelsW) memcpy(pixelsW, orig.pixelsW, orig.length());
+      }
       if (orig.name) { name = static_cast<char*>(allocate_buffer(strlen(orig.name)+1, BFRALLOC_PREFER_PSRAM)); if (name) strcpy(name, orig.name); }
       if (orig.data) { if (allocateData(orig._dataLen)) memcpy(data, orig.data, orig._dataLen); }
 #ifndef WLED_DISABLE_MODIFIERS
@@ -118,6 +131,7 @@ Segment::Segment(Segment &&orig) noexcept {
   orig.data = nullptr;
   orig._dataLen = 0;
   orig.pixels = nullptr;
+  orig.pixelsW = nullptr;
 #ifndef WLED_DISABLE_MODIFIERS
   orig.mods = nullptr;
   orig.modCnt = 0;
@@ -136,6 +150,8 @@ Segment& Segment::operator= (const Segment &orig) {
     deallocateData();
     p_free(pixels);
     pixels = nullptr;
+    p_free(pixelsW);
+    pixelsW = nullptr;
     // copy source
     memcpy((void*)this, (void*)&orig, sizeof(Segment));
     // erase pointers to allocated data
@@ -149,9 +165,13 @@ Segment& Segment::operator= (const Segment &orig) {
     // copy source data
     if (orig.pixels) {
       // allocate pixel buffer: prefer IRAM/PSRAM
-      pixels = static_cast<uint32_t*>(allocate_buffer(orig.length() * sizeof(uint32_t), BFRALLOC_PREFER_PSRAM | BFRALLOC_NOBYTEACCESS));
+      pixels = static_cast<SegPixel*>(allocate_buffer(orig.length() * segPixelBytes(), BFRALLOC_PREFER_PSRAM | BFRALLOC_NOBYTEACCESS));
       if (pixels) {
-        memcpy(pixels, orig.pixels, sizeof(uint32_t) * orig.length());
+        memcpy(pixels, orig.pixels, segPixelBytes() * orig.length());
+        if (orig.pixelsW) {
+          pixelsW = static_cast<uint8_t*>(allocate_buffer(orig.length(), BFRALLOC_PREFER_PSRAM));
+          if (pixelsW) memcpy(pixelsW, orig.pixelsW, orig.length());
+        }
         if (orig.name) { name = static_cast<char*>(allocate_buffer(strlen(orig.name)+1, BFRALLOC_PREFER_PSRAM)); if (name) strcpy(name, orig.name); }
         if (orig.data) { if (allocateData(orig._dataLen)) memcpy(data, orig.data, orig._dataLen); }
 #ifndef WLED_DISABLE_MODIFIERS
@@ -183,6 +203,7 @@ Segment& Segment::operator= (Segment &&orig) noexcept {
     orig.data = nullptr;
     orig._dataLen = 0;
     orig.pixels = nullptr;
+  orig.pixelsW = nullptr;
     orig._t = nullptr; // old segment cannot be in transition
 #ifndef WLED_DISABLE_MODIFIERS
     orig.mods = nullptr;
@@ -218,6 +239,7 @@ bool Segment::allocateData(size_t len) {
   if (data) {
     d_free(data); // free data and try to allocate again (segment buffer may be blocking contiguous heap)
     Segment::addUsedSegmentData(-_dataLen); // subtract buffer size
+    _dataLen = 0; // keep _dataLen consistent if the subsequent allocation fails
   }
 
   data = static_cast<byte*>(allocate_buffer(len, BFRALLOC_PREFER_DRAM | BFRALLOC_CLEAR)); // prefer DRAM over PSRAM for speed
@@ -262,7 +284,8 @@ void Segment::resetIfRequired() {
     else memset(data, 0, _dataLen);  // can prevent heap fragmentation
     DEBUG_PRINTF_P(PSTR("-- Segment %p reset, data cleared\n"), this);
   }
-  if (pixels) for (size_t i = 0; i < length(); i++) pixels[i] = BLACK; // clear pixel buffer
+  if (pixels) memset(pixels, 0, length() * segPixelBytes()); // clear pixel buffer
+  if (pixelsW) { p_free(pixelsW); pixelsW = nullptr; } // release lazy white buffer on effect reset
   freeModBufs();
   step = 0; call = 0; aux0 = 0; aux1 = 0;
   reset = false;
@@ -703,7 +726,9 @@ void Segment::setGeometry(uint16_t i1, uint16_t i2, uint8_t grp, uint8_t spc, ui
     // allocate render buffer (always entire segment), prefer IRAM/PSRAM. Note: impact on FPS with PSRAM buffer is low (<2% with QSPI PSRAM) on S2/S3
     // Note we don't pass BFRALLOC_CLEAR as resetIfRequired() will initialize the buffer later
     p_free(pixels);
-    pixels = static_cast<uint32_t*>(allocate_buffer(length() * sizeof(uint32_t), BFRALLOC_PREFER_PSRAM | BFRALLOC_NOBYTEACCESS));
+    p_free(pixelsW);
+    pixelsW = nullptr;
+    pixels = static_cast<SegPixel*>(allocate_buffer(length() * segPixelBytes(), BFRALLOC_PREFER_PSRAM | BFRALLOC_NOBYTEACCESS));
     if (!pixels) {
       DEBUGFX_PRINTLN(F("!!! Not enough RAM for pixel buffer !!!"));
       errorFlag = ERR_NORAM_PX;
@@ -718,6 +743,8 @@ void Segment::setGeometry(uint16_t i1, uint16_t i2, uint8_t grp, uint8_t spc, ui
     deallocateData();
     p_free(pixels);
     pixels = nullptr;
+    p_free(pixelsW);
+    pixelsW = nullptr;
   } else {
     refreshLightCapabilities();
   }
@@ -2422,13 +2449,13 @@ bool WS2812FX::ensureCachedStates() const {
   bool dummyUniform = true;
   bool dummyAllOpaque = true;
   uint8_t dummyCCT = 127;
-  buildFrameStates(_stateBuf, _renderBufCap, nullptr, nullptr, nullptr, _cachedNumActive, dummyUniform, dummyCCT, dummyAllOpaque);
+  buildFrameStates(_stateBuf, _renderBufCap, nullptr, nullptr, nullptr, nullptr, _cachedNumActive, dummyUniform, dummyCCT, dummyAllOpaque);
   _stateCacheValid = true;
   return true;
 }
 
-void WS2812FX::buildFrameStates(SegRenderState* states, uint8_t capacity, const uint32_t** segPixels, uint8_t* segOpacity, uint8_t* segCCT, uint8_t &numActive, bool &uniformCCT, uint8_t &uniformCCTVal, bool &allOpaque,
-                                const uint32_t* const* modPixels, const uint32_t* const* modOldPixels) const {
+void WS2812FX::buildFrameStates(SegRenderState* states, uint8_t capacity, const SegPixel** segPixels, const uint8_t** segPixelsW, uint8_t* segOpacity, uint8_t* segCCT, uint8_t &numActive, bool &uniformCCT, uint8_t &uniformCCTVal, bool &allOpaque,
+                                const SegPixel* const* modPixels, const SegPixel* const* modOldPixels) const {
   numActive = 0;
   uniformCCT = true;
   uniformCCTVal = 127;
@@ -2444,8 +2471,10 @@ void WS2812FX::buildFrameStates(SegRenderState* states, uint8_t capacity, const 
 
     SegRenderState &s = states[numActive];
     s.pixels = (modPixels && modPixels[segIdx]) ? modPixels[segIdx] : seg.pixels;
+    s.pixelsW = (modPixels && modPixels[segIdx]) ? nullptr : seg.pixelsW;
     s.segO = seg.getOldSegment();
     s.pixelsO = s.segO ? ((modOldPixels && modOldPixels[segIdx]) ? modOldPixels[segIdx] : s.segO->pixels) : nullptr;
+    s.pixelsWO = (s.segO && !(modOldPixels && modOldPixels[segIdx])) ? s.segO->pixelsW : nullptr;
     s.start = seg.start;
     s.stop = seg.stop;
     s.startY = (uint8_t)seg.startY;
@@ -2572,6 +2601,7 @@ void WS2812FX::buildFrameStates(SegRenderState* states, uint8_t capacity, const 
     }
 
     if (segPixels)  segPixels[numActive]  = s.pixels;
+    if (segPixelsW) segPixelsW[numActive] = s.pixelsW;
     if (segOpacity) segOpacity[numActive] = s.opacity;
     if (segCCT)     segCCT[numActive]     = s.cct;
     numActive++;
@@ -2595,6 +2625,7 @@ bool WS2812FX::buildSegPlans(const SegRenderState* states, uint8_t numActive, Se
 
     SegPlan &p = plans[n];
     p.pixels    = s.pixels;
+    p.pixelsW   = s.pixelsW;
     p.opacity   = s.opacity;
     p.blendMode = s.blendMode;
     p.cct       = s.cct;
@@ -2656,14 +2687,25 @@ void WS2812FX::blendStatePixel(const SegRenderState &s, uint16_t logIdx, uint16_
 
   uint32_t c_a = BLACK;
   if (!useOld) {
-    if (s.pixels && sx < s.nCols && sy < s.nRows) c_a = s.pixels[sx + sy * s.nCols];
+    if (s.pixels && sx < s.nCols && sy < s.nRows) {
+      const size_t idx = sx + sy * s.nCols;
+      c_a = readSegPixel(s.pixels, idx);
+      if (s.pixelsW) c_a |= uint32_t(s.pixelsW[idx]) << 24;
+    }
   } else {
-    if (s.pixelsO && sx < s.oCols && sy < s.oRows) c_a = s.pixelsO[sx + sy * s.oCols];
+    if (s.pixelsO && sx < s.oCols && sy < s.oRows) {
+      const size_t idx = sx + sy * s.oCols;
+      c_a = readSegPixel(s.pixelsO, idx);
+      if (s.pixelsWO) c_a |= uint32_t(s.pixelsWO[idx]) << 24;
+    }
   }
 
   if (s.fadeOldDiffMode) {
     if (s.pixelsO && sx < s.oCols && sy < s.oRows) {
-      c_a = color_blend16(c_a, s.pixelsO[sx + sy * s.oCols], s.progInv);
+      const size_t idx = sx + sy * s.oCols;
+      uint32_t c_o = readSegPixel(s.pixelsO, idx);
+      if (s.pixelsWO) c_o |= uint32_t(s.pixelsWO[idx]) << 24;
+      c_a = color_blend16(c_a, c_o, s.progInv);
     }
   } else if (s.style != TRANSITION_FADE) {
     if ((s.powerOffTrans && !clipped) || (s.powerOnTrans && clipped)) c_a = BLACK;
@@ -2884,8 +2926,8 @@ void WS2812FX::show() {
       bool allOpaque = true;
       uint8_t uniformCCTVal = 127;
 
-      const uint32_t* modPx[MAX_NUM_SEGMENTS] = {};
-      const uint32_t* modOldPx[MAX_NUM_SEGMENTS] = {};
+      const SegPixel* modPx[MAX_NUM_SEGMENTS] = {};
+      const SegPixel* modOldPx[MAX_NUM_SEGMENTS] = {};
       bool pushedFromStackBuf = false;
 
 #ifndef WLED_DISABLE_MODIFIERS
@@ -2981,7 +3023,7 @@ void WS2812FX::show() {
           }
         }
 
-        buildFrameStates(states, _renderBufCap, nullptr, nullptr, nullptr, numActive, uniformCCT, uniformCCTVal, allOpaque);
+        buildFrameStates(states, _renderBufCap, nullptr, nullptr, nullptr, nullptr, numActive, uniformCCT, uniformCCTVal, allOpaque);
         _cachedNumActive = numActive;
         _stateCacheValid = false;
 
@@ -3104,7 +3146,7 @@ void WS2812FX::show() {
               if (liveStack) {
                 if (srcId >= i) {
                   if (!builtSnap) {
-                    buildFrameStates(states, _renderBufCap, nullptr, nullptr, nullptr, numActive, uniformCCT, uniformCCTVal, allOpaque);
+                    buildFrameStates(states, _renderBufCap, nullptr, nullptr, nullptr, nullptr, numActive, uniformCCT, uniformCCTVal, allOpaque);
                     builtSnap = true;
                   }
                   runCopyMod(seg, i, *cm, true, nullptr, 0, states, numActive);
@@ -3156,7 +3198,7 @@ void WS2812FX::show() {
             // Lower-stack MOD_COPY (srcId < i): pull composed stack of active segments 0..i-1 via composeLogicalPixel
             if (const SegMod *cm = activeCopyMod(seg)) {
               if ((cm->flags & MOD_FLAG_STACK) && cm->p[0] < i) {
-                buildFrameStates(states, _renderBufCap, nullptr, nullptr, nullptr, numActive, uniformCCT, uniformCCTVal, allOpaque, modPx, modOldPx);
+                buildFrameStates(states, _renderBufCap, nullptr, nullptr, nullptr, nullptr, numActive, uniformCCT, uniformCCTVal, allOpaque, modPx, modOldPx);
                 runCopyMod(seg, i, *cm, true, nullptr, 0, states, activeBeforeI);
               }
             }
@@ -3209,12 +3251,13 @@ void WS2812FX::show() {
 
       if (!pushedFromStackBuf) {
 #ifndef WLED_DISABLE_PHYSMAP
-        const uint32_t* segPixels[MAX_NUM_SEGMENTS];
+        const SegPixel* segPixels[MAX_NUM_SEGMENTS];
+        const uint8_t*  segPixelsW[MAX_NUM_SEGMENTS];
         uint8_t segOpacity[MAX_NUM_SEGMENTS];
         uint8_t segCCT[MAX_NUM_SEGMENTS];
-        buildFrameStates(states, _renderBufCap, segPixels, segOpacity, segCCT, numActive, uniformCCT, uniformCCTVal, allOpaque, modPx, modOldPx);
+        buildFrameStates(states, _renderBufCap, segPixels, segPixelsW, segOpacity, segCCT, numActive, uniformCCT, uniformCCTVal, allOpaque, modPx, modOldPx);
 #else
-        buildFrameStates(states, _renderBufCap, nullptr, nullptr, nullptr, numActive, uniformCCT, uniformCCTVal, allOpaque, modPx, modOldPx);
+        buildFrameStates(states, _renderBufCap, nullptr, nullptr, nullptr, nullptr, numActive, uniformCCT, uniformCCTVal, allOpaque, modPx, modOldPx);
 #endif
         _cachedNumActive = numActive;
         _stateCacheValid = true;
@@ -3226,6 +3269,7 @@ void WS2812FX::show() {
         PullPixelContext ctx{};
 #ifndef WLED_DISABLE_PHYSMAP
         ctx.segPixels      = segPixels;
+        ctx.segPixelsW     = segPixelsW;
         ctx.segOpacity     = segOpacity;
         ctx.segCCT         = segCCT;
         ctx.physOwner      = _physOwner;
@@ -3648,14 +3692,45 @@ void WS2812FX::setRange(uint16_t i, uint16_t i2, uint32_t col) {
   for (unsigned x = i; x <= i2; x++) setPixelColor(x, col);
 }
 
+// AI: below section was generated by an AI
+void WS2812FX::reallocateSegmentBuffers() {
+  invalidateStateCache();
+  const size_t pxBytes = segPixelBytes(segBufMode);
+  // Phase 1: stop transitions, free old pixel/white buffers and large effect data BEFORE
+  // allocating new buffers (prevents heap fragmentation and avoids memset() on old smaller size).
+  for (Segment &seg : _segments) {
+    seg.stopTransition();
+    seg.freeModBufs();
+    seg.deallocateData();
+    p_free(seg.pixels);
+    seg.pixels = nullptr;
+    p_free(seg.pixelsW);
+    seg.pixelsW = nullptr;
+    seg.step = 0; seg.call = 0; seg.aux0 = 0; seg.aux1 = 0;
+    seg.reset = false;
+  }
+  // Phase 2: allocate new pixel buffers at the new segBufMode byte size.
+  for (Segment &seg : _segments) {
+    const size_t len = seg.length();
+    if (len == 0) continue;
+    seg.pixels = static_cast<SegPixel*>(allocate_buffer(len * pxBytes, BFRALLOC_PREFER_PSRAM | BFRALLOC_NOBYTEACCESS | BFRALLOC_CLEAR));
+    if (!seg.pixels) {
+      DEBUGFX_PRINTLN(F("!!! Not enough RAM for pixel buffer !!!"));
+      errorFlag = ERR_NORAM_PX;
+      seg.stop = 0;
+    }
+  }
+}
+// AI: end
+
 #ifdef WLED_DEBUG
+
 void WS2812FX::printSize() {
   size_t size = 0;
   for (const Segment &seg : _segments) size += seg.getSize();
   DEBUG_PRINTF_P(PSTR("Segments: %d -> %u/%dB\n"), _segments.size(), size, Segment::getUsedSegmentData());
   for (const Segment &seg : _segments) DEBUG_PRINTF_P(PSTR("  Seg: %d,%d [A=%d, 2D=%d, RGB=%d, W=%d, CCT=%d]\n"), seg.width(), seg.height(), seg.isActive(), seg.is2D(), seg.hasRGB(), seg.hasWhite(), seg.isCCT());
-  DEBUG_PRINTF_P(PSTR("Modes: %d*%d=%uB\n"), sizeof(mode_ptr), _mode.size(), (_mode.capacity()*sizeof(mode_ptr)));
-  DEBUG_PRINTF_P(PSTR("Data: %d*%d=%uB\n"), sizeof(const char *), _modeData.size(), (_modeData.capacity()*sizeof(const char *)));
+  DEBUG_PRINTF_P(PSTR("Modes: %d\n"), (int)getModeCount());
 #ifndef WLED_DISABLE_PHYSMAP
   const uint32_t physMapBytesPerPixel = sizeof(*_physOwner) + sizeof(*_physIdx);
   DEBUG_PRINTF_P(PSTR("PhysMap: %u*%d=%uB\n"), physMapBytesPerPixel, (int)_physMapLen, _physMapLen*physMapBytesPerPixel);

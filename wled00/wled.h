@@ -389,6 +389,11 @@ WLED_GLOBAL bool cctICused          _INIT(true);  // CCT IC used (Athom 15W bulb
 #else
 WLED_GLOBAL bool cctICused          _INIT(false); // CCT IC used (Athom 15W bulbs)
 #endif
+#ifdef ESP8266
+WLED_GLOBAL uint8_t segBufMode      _INIT(2);     // 0=RGBW (4 B/px), 1=RGB (3 B/px), 2=RGB565 (2 B/px)
+#else
+WLED_GLOBAL uint8_t segBufMode      _INIT(0);     // 0=RGBW (4 B/px), 1=RGB (3 B/px), 2=RGB565 (2 B/px)
+#endif
 WLED_GLOBAL bool gammaCorrectCol    _INIT(true);  // use gamma correction on colors
 WLED_GLOBAL bool applyGamma         _INIT(true);  // apply gamma correction to colors if not (temporarily) disabled
 WLED_GLOBAL bool gammaCorrectBri    _INIT(false); // use gamma correction on brightness

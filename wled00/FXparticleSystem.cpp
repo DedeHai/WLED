@@ -578,13 +578,13 @@ void ParticleSystem2D::render() {
     for (int32_t y = 0; y <= maxYpixel; y++) {
       int index = y * (maxXpixel + 1);
       for (int32_t x = 0; x <= maxXpixel; x++) {
-        framebuffer[index] = fast_color_scale(framebuffer[index], motionBlur); // note: could skip if only globalsmear is active but usually they are both active and scaling is fast enough
+        writeSegPixel(framebuffer, index, fast_color_scale(readSegPixel(framebuffer, index), motionBlur)); // note: could skip if only globalsmear is active but usually they are both active and scaling is fast enough
         index++;
       }
     }
   }
   else { // no blurring: clear buffer
-    memset(framebuffer, 0, (maxXpixel+1) * (maxYpixel+1) * sizeof(CRGBW));
+    memset(framebuffer, 0, (maxXpixel+1) * (maxYpixel+1) * segPixelBytes());
   }
 
   // go over particles and render them to the buffer
@@ -628,7 +628,7 @@ void WLED_O2_ATTR ParticleSystem2D::renderParticle(const uint32_t particleindex,
     uint32_t y = particles[particleindex].y >> PS_P_RADIUS_SHIFT;
     if (x <= (uint32_t)maxXpixel && y <= (uint32_t)maxYpixel) {
       uint32_t index = x + (maxYpixel - y) * (maxXpixel + 1); // flip y coordinate (0,0 is bottom left in PS but top left in framebuffer)
-      framebuffer[index] = fast_color_scaleAdd(framebuffer[index], color, brightness);
+      writeSegPixel(framebuffer, index, fast_color_scaleAdd(readSegPixel(framebuffer, index), color, brightness));
     }
     return;
   }
@@ -718,7 +718,7 @@ void WLED_O2_ATTR ParticleSystem2D::renderParticle(const uint32_t particleindex,
   for (uint32_t i = 0; i < 4; i++) {
     if (pixelvalid[i]) {
       uint32_t idx = pixco[i].x + (maxYpixel - pixco[i].y) * (maxXpixel + 1); // flip y coordinate (0,0 is bottom left in PS but top left in framebuffer)
-      framebuffer[idx] = fast_color_scaleAdd(framebuffer[idx], color, pxlbrightness[i]); // order is: bottom left, bottom right, top right, top left
+      writeSegPixel(framebuffer, idx, fast_color_scaleAdd(readSegPixel(framebuffer, idx), color, pxlbrightness[i])); // order is: bottom left, bottom right, top right, top left
     }
   }
 }
@@ -802,7 +802,7 @@ void WLED_O2_ATTR ParticleSystem2D::renderLargeParticle(const uint32_t size, con
       pixel_brightness = gamma8inv(pixel_brightness); // invert brigthess so brightness distribution is linear after gamma correction
       // Render pixel
       uint32_t idx = render_x + (maxYpixel - render_y) * matrixX; // flip y coordinate (0,0 is bottom left in PS but top left in framebuffer)
-      framebuffer[idx] = fast_color_scaleAdd(framebuffer[idx], color, pixel_brightness);
+      writeSegPixel(framebuffer, idx, fast_color_scaleAdd(readSegPixel(framebuffer, idx), color, pixel_brightness));
     }
   }
 }
@@ -1437,11 +1437,11 @@ void ParticleSystem1D::render() {
 
   if (motionBlur) { // blurring active
     for (int32_t x = 0; x <= maxXpixel; x++) {
-      framebuffer[x] = fast_color_scale(framebuffer[x], motionBlur);
+      writeSegPixel(framebuffer, x, fast_color_scale(readSegPixel(framebuffer, x), motionBlur));
     }
   }
   else { // no blurring: clear buffer
-    memset(framebuffer, 0, (maxXpixel+1) * sizeof(CRGBW));
+    memset(framebuffer, 0, (maxXpixel+1) * segPixelBytes());
   }
 
   // go over particles and render them to the buffer
@@ -1471,7 +1471,7 @@ void ParticleSystem1D::render() {
   CRGBW bg_color = SEGCOLOR(1);
   if (bg_color > 0) { //if not black
     for (int32_t i = 0; i <= maxXpixel; i++) {
-      framebuffer[i] = fast_color_scaleAdd(framebuffer[i], bg_color);
+      writeSegPixel(framebuffer, i, fast_color_scaleAdd(readSegPixel(framebuffer, i), bg_color));
     }
   }
 #ifndef WLED_DISABLE_2D
@@ -1479,7 +1479,7 @@ void ParticleSystem1D::render() {
   if (SEGMENT.is2D() && SEGMENT.map1D2D) {
     for (int x = 0; x <= maxXpixel; x++) {
     //for (int x = 0; x < SEGMENT.vLength(); x++) {
-      SEGMENT.setPixelColor(x, framebuffer[x]); // this applies the mapping
+      SEGMENT.setPixelColor(x, readSegPixel(framebuffer, x)); // this applies the mapping
     }
   }
 #endif
@@ -1494,7 +1494,7 @@ void WLED_O2_ATTR ParticleSystem1D::renderParticle(const uint32_t particleindex,
   if (size == 0) { //single pixel particle, can be out of bounds as oob checking is made for 2-pixel particles (and updating it uses more code)
     uint32_t x =  particles[particleindex].x >> PS_P_RADIUS_SHIFT_1D;
     if (x <= (uint32_t)maxXpixel) { //by making x unsigned there is no need to check < 0 as it will overflow
-      framebuffer[x] = fast_color_scaleAdd(framebuffer[x], color, brightness);
+      writeSegPixel(framebuffer, x, fast_color_scaleAdd(readSegPixel(framebuffer, x), color, brightness));
     }
     return;
   }
@@ -1550,7 +1550,7 @@ void WLED_O2_ATTR ParticleSystem1D::renderParticle(const uint32_t particleindex,
   }
   for (uint32_t i = 0; i < 2; i++) {
     if (pxlisinframe[i]) {
-      framebuffer[pixco[i]] = fast_color_scaleAdd(framebuffer[pixco[i]], color, pxlbrightness[i]);
+      writeSegPixel(framebuffer, pixco[i], fast_color_scaleAdd(readSegPixel(framebuffer, pixco[i]), color, pxlbrightness[i]));
     }
   }
 }
@@ -1596,7 +1596,7 @@ void WLED_O2_ATTR ParticleSystem1D::renderLargeParticle(const uint32_t size, con
     //if (pixel_brightness == 0) continue; // skip black pixels note: very few pixels will be black, skipping this is usually faster
 
     // Render pixel
-    framebuffer[render_x] = fast_color_scaleAdd(framebuffer[render_x], color, pixel_brightness);
+    writeSegPixel(framebuffer, render_x, fast_color_scaleAdd(readSegPixel(framebuffer, render_x), color, pixel_brightness));
   }
 }
 
@@ -1772,8 +1772,8 @@ void ParticleSystem1D::updatePSpointers(bool isadvanced) {
   PSdataEnd = reinterpret_cast<uint8_t *>(sources + numSources);   // pointer to first available byte after the PS for FX additional data (already aligned to 4 byte boundary)
 #ifndef WLED_DISABLE_2D
   if (SEGMENT.is2D() && SEGMENT.map1D2D) {
-    framebuffer = reinterpret_cast<uint32_t *>(sources + numSources); // use local framebuffer for 1D->2D mapping
-    PSdataEnd = reinterpret_cast<uint8_t *>(framebuffer + SEGMENT.maxMappingLength()); // pointer to first available byte after the PS for FX additional data (still aligned to 4 byte boundary)
+    framebuffer = reinterpret_cast<SegPixel *>(sources + numSources); // use local framebuffer for 1D->2D mapping
+    PSdataEnd = reinterpret_cast<uint8_t *>(framebuffer + SEGMENT.maxMappingLength()); // pointer to first available byte after the PS for FX additional data
   }
   else
 #endif

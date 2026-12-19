@@ -349,7 +349,7 @@ void getSettingsJS(byte subPage, Print& settingsScript)
     appendGPIOinfo(settingsScript);
 
     // set limits
-    settingsScript.printf_P(PSTR("bLimits(%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d);"),
+    settingsScript.printf_P(PSTR("bLimits(%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d);"),
       WLED_PLATFORM_ID, // TODO: replace with a info json lookup
       MAX_LEDS_PER_BUS,
       MAX_LED_MEMORY,
@@ -364,15 +364,17 @@ void getSettingsJS(byte subPage, Print& settingsScript)
       WLEDpixelBus::DEFAULT_DMA_BUFFER_SIZE,
       WLEDpixelBus::MAX_CUSTOM_CHANNELS,
       #ifdef WLED_ENABLE_HUB75MATRIX // show or hide hub75 bus type
-      1 // hub75 enabled
+      1, // hub75 enabled
       #else
-      0 // hub75 disabled
+      0, // hub75 disabled
       #endif
+      (int)segPixelBytes()
     );
 
     printSetFormCheckbox(settingsScript,PSTR("MS"),strip.autoSegments);
     printSetFormCheckbox(settingsScript,PSTR("CCT"),strip.correctWB);
     printSetFormCheckbox(settingsScript,PSTR("IC"),cctICused);
+    printSetFormValue(settingsScript,PSTR("SBM"),segBufMode);
     printSetFormCheckbox(settingsScript,PSTR("CR"),strip.cctFromRgb);
     printSetFormValue(settingsScript,PSTR("CB"),Bus::getCCTBlend());
     printSetFormValue(settingsScript,PSTR("FR"),strip.getTargetFps());

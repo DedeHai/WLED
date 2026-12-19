@@ -11269,7 +11269,6 @@ static constexpr BuiltinFXTable createBuiltinFXTable() {
   }
 
   fxList.add(FX_MODE_STATIC, &mode_static, _data_FX_MODE_STATIC); // Solid must be first!
-  fxList.add(FX_MODE_COPY, &mode_copy_segment, _data_FX_MODE_COPY);
   // --- 1D non-audio effects ---
   fxList.add(FX_MODE_BLINK, &mode_blink, _data_FX_MODE_BLINK);
   fxList.add(FX_MODE_BREATH, &mode_breath, _data_FX_MODE_BREATH);

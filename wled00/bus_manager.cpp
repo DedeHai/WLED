@@ -401,7 +401,9 @@ static const uint8_t* getBriGammaLut(uint16_t scale, const uint8_t* gt, uint16_t
     if ((uint16_t)(x - pl.x0) >= pl.w || (uint16_t)(y - pl.y0) >= pl.h) continue;
     outCCT = pl.cct;
     if (pl.opacity == 0) continue;
-    const uint32_t c_a = pl.pixels[(int32_t)x * pl.tx + (int32_t)y * pl.ty + pl.base];
+    const int32_t pixIdx = (int32_t)x * pl.tx + (int32_t)y * pl.ty + pl.base;
+    uint32_t c_a = readSegPixel(pl.pixels, pixIdx);
+    if (pl.pixelsW) c_a |= uint32_t(pl.pixelsW[pixIdx]) << 24;
     if (pl.blendMode == 0 && pl.opacity == 255) {
       accum = c_a;
     } else {
@@ -418,7 +420,8 @@ uint32_t PullPixelContext::pullPixel(uint16_t globalPix, uint8_t &outCCT) const 
   if (globalPix < physMapLen) {
     const uint8_t owner = physOwner[globalPix];
     if (owner < PHYS_SEG_BLACK) {
-      uint32_t c = segPixels[owner][physIdx[globalPix]];
+      uint32_t c = readSegPixel(segPixels[owner], physIdx[globalPix]);
+      if (segPixelsW && segPixelsW[owner]) c |= uint32_t(segPixelsW[owner][physIdx[globalPix]]) << 24;
       if (!allOpaque) {
         const uint8_t op = segOpacity[owner];
         if (op == 0) c = 0;
@@ -479,6 +482,21 @@ void Bus::updateFromBuffer(const PullPixelContext &ctx) {
 
 void BusDigital::updateFromBuffer(const PullPixelContext &ctx) {
   if (!_valid || !_busPtr || _len == 0) return;
+
+#ifdef WLED_DEBUG
+  struct PullTimer {
+    uint32_t t0 = micros();
+    uint16_t len;
+    ~PullTimer() {
+      static uint32_t acc = 0, cnt = 0;
+      acc += (micros() - t0);
+      if (++cnt >= 100) {
+        DEBUG_PRINTF_P(PSTR("[PERF] updateFromBuffer(%u px, %u B/px): %lu us avg\n"), len, (unsigned)segPixelBytes(), (unsigned long)(acc / cnt));
+        acc = 0; cnt = 0;
+      }
+    }
+  } _pullTimer{ micros(), _len };
+#endif
 
   _colorSum = 0;
   const uint16_t len = _len;
@@ -563,7 +581,10 @@ void BusDigital::updateFromBuffer(const PullPixelContext &ctx) {
         const uint16_t activeLen = (p1 > p0) ? (p1 - p0) : 0;
         const uint8_t* const lut = getBriGammaLut(effScale, gt, activeLen);
         const int32_t srcStep = pl.tx;
-        const uint32_t* __restrict__ src = activeLen ? (pl.pixels + ((int32_t)(start + p0) * srcStep + pl.base)) : nullptr;
+        const size_t pxB = segPixelBytes();
+        const int32_t srcStart = (int32_t)(start + p0) * srcStep + pl.base;
+        const SegPixel* __restrict__ src = activeLen ? (pl.pixels + (size_t)srcStart * pxB) : nullptr;
+        const int32_t srcByteStep = srcStep * (int32_t)pxB;
         if (rawBuf) {
           const uint8_t idxR = enc.idxR(), idxG = enc.idxG(), idxB = enc.idxB();
           if (p0 > 0) {
@@ -576,12 +597,31 @@ void BusDigital::updateFromBuffer(const PullPixelContext &ctx) {
           }
           const int step = reversed ? -3 : 3;
           uint8_t* __restrict__ out = pixelData + (size_t)(reversed ? (skip + len - 1 - p0) : (skip + p0)) * 3;
-          for (uint16_t p = 0; p < activeLen; ++p, out += step, src += srcStep) {
-            const uint32_t c = *src;
-            if ((c & 0x00FFFFFFu) == 0) { out[0] = 0; out[1] = 0; out[2] = 0; continue; }
-            uint8_t r, g, b;
-            encodeRgb3(c, lut, effScale, r, g, b);
-            out[idxR] = r; out[idxG] = g; out[idxB] = b;
+          const uint8_t bm = segBufMode;
+          if (bm == 2) {
+            for (uint16_t p = 0; p < activeLen; ++p, out += step, src += srcByteStep) {
+              const uint32_t c = unpackRGB565(*reinterpret_cast<const uint16_t*>(src));
+              if ((c & 0x00FFFFFFu) == 0) { out[0] = 0; out[1] = 0; out[2] = 0; continue; }
+              uint8_t r, g, b;
+              encodeRgb3(c, lut, effScale, r, g, b);
+              out[idxR] = r; out[idxG] = g; out[idxB] = b;
+            }
+          } else if (bm == 1) {
+            for (uint16_t p = 0; p < activeLen; ++p, out += step, src += srcByteStep) {
+              const uint32_t c = (uint32_t(src[2]) << 16) | (uint32_t(src[1]) << 8) | uint32_t(src[0]);
+              if ((c & 0x00FFFFFFu) == 0) { out[0] = 0; out[1] = 0; out[2] = 0; continue; }
+              uint8_t r, g, b;
+              encodeRgb3(c, lut, effScale, r, g, b);
+              out[idxR] = r; out[idxG] = g; out[idxB] = b;
+            }
+          } else {
+            for (uint16_t p = 0; p < activeLen; ++p, out += step, src += srcByteStep) {
+              const uint32_t c = *reinterpret_cast<const uint32_t*>(src);
+              if ((c & 0x00FFFFFFu) == 0) { out[0] = 0; out[1] = 0; out[2] = 0; continue; }
+              uint8_t r, g, b;
+              encodeRgb3(c, lut, effScale, r, g, b);
+              out[idxR] = r; out[idxG] = g; out[idxB] = b;
+            }
           }
         }
 #ifdef ESP8266
@@ -590,8 +630,8 @@ void BusDigital::updateFromBuffer(const PullPixelContext &ctx) {
           const int busStep = reversed ? -1 : 1;
           uint16_t p = 0;
           for (; p < p0; ++p, busPix += busStep) _busPtr->setPixelColor(busPix, 0, 0);
-          for (; p < p1; ++p, busPix += busStep, src += srcStep) {
-            const uint32_t c = *src;
+          for (; p < p1; ++p, busPix += busStep, src += srcByteStep) {
+            const uint32_t c = readSegPixel(src, 0);
             if ((c & 0x00FFFFFFu) == 0) { _busPtr->setPixelColor(busPix, 0, 0); continue; }
             uint8_t r, g, b;
             encodeRgb3(c, lut, effScale, r, g, b);
@@ -615,14 +655,16 @@ void BusDigital::updateFromBuffer(const PullPixelContext &ctx) {
         ? (uint16_t)std::min<uint32_t>(len, ctx.physMapLen - start) : 0;
       const uint8_t*  __restrict__ busOwner   = pEnd ? (ctx.physOwner + start) : nullptr;
       const uint16_t* __restrict__ busIdx     = pEnd ? (ctx.physIdx + start) : nullptr;
-      const uint32_t* const* __restrict__ segPixels  = ctx.segPixels;
+      const SegPixel* const* __restrict__ segPixels  = ctx.segPixels;
+      const uint8_t*  const* __restrict__ segPixelsW = ctx.segPixelsW;
       const uint8_t*  __restrict__ segOpacity = ctx.segOpacity;
       const bool allOpaque = ctx.allOpaque;
       for (uint16_t p = 0; p < pEnd; ++p, out += step) {
         const uint8_t owner = busOwner[p];
         uint32_t c;
         if (owner < PHYS_SEG_BLACK) {
-          c = segPixels[owner][busIdx[p]];
+          c = readSegPixel(segPixels[owner], busIdx[p]);
+          if (segPixelsW && segPixelsW[owner]) c |= uint32_t(segPixelsW[owner][busIdx[p]]) << 24;
           if (!allOpaque) {
             const uint8_t op = segOpacity[owner];
             if (op == 0) { out[0] = 0; out[1] = 0; out[2] = 0; continue; }

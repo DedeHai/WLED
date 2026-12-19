@@ -234,7 +234,7 @@
 				UI();
 			});	// If we set async false, file is loaded and executed, then next statement is processed
 		}
-		function bLimits(c,p,m,l,o,di,r,i,bb,a,n,dm,cc,h75) {
+		function bLimits(c,p,m,l,o,di,r,i,bb,a,n,dm,cc,h75,spb) {
 			chipID = c;		// chip/platformID - 0 = ESP8266, 1 = ESP32, 2 = C3, 3 = S2, 4 = S3, 5 = C5, 6 = C6, 7 = C61, 8 = P4
 			maxPB = p;		// maxPB - max LEDs per bus
 			maxM  = m;		// maxM - max LED memory
@@ -249,6 +249,7 @@
 			dmaDef = dm;	// DMA buffer size
 			maxCustomCh = cc;	// maxCustomCh - max channels per custom bus, WLEDpixelBus::MAX_CUSTOM_CHANNELS in WLEDpixelBus.h
 			hasHub75 = h75;  	// HUB75 support compiled in
+			segPxB = spb || 4;	// bytes per pixel in segment render buffer (WLED_SEG_PIXEL_BYTES)
 		}
 		function is8266() { return chipID == 0; } // NOTE: see const.h: WLED_PLATFORM_ID (TODO: use info json lookup instead)
 		// Returns true if bus n on ESP8266 uses parallel BitBang output (pin is not GPIO1/2/3 which use UART/DMA)
@@ -457,13 +458,13 @@
 		function getMem(t, n) {
 			if (isAna(t)) return 5;	// analog
 			let len = parseInt(d.Sf["LC"+n].value) + parseInt(d.Sf["SL"+n].value);
-			let pbfr = len * 8; // pixel buffers: global buffer + segment buffer
+			let pbfr = len * (4 + (segPxB || 4)); // pixel buffers: global buffer + segment buffer
 			let ch = getChannels(t, n);
 
 			let mem = 0;
 			if (isDig(t)) {
 				if (is8266()) {
-					pbfr = len * 4; // no global buffer on ESP8266
+					pbfr = len * (segPxB || 4); // no global buffer on ESP8266
 					let pin = parseInt(d.Sf["L0"+n].value);
 					if (pin === 3) {
 						mem += len * ch * 4 + 40; // DMA: 4-step I2S pre-expanded encode buffer + 40 byte reset latch
@@ -1482,6 +1483,12 @@ Swap: <select id="xw${s}" name="XW${s}">
 		Global Color Correction: <input type="checkbox" name="CC" onchange="UI()"><br>
 		<div id="cc_g"></div><br>
 		White Balance correction: <input type="checkbox" name="CCT"><br>
+		Segment buffer format:
+		<select name="SBM" onchange="segPxB=([4,3,2][+this.value]||4);UI()">
+			<option value=0>RGBW (4 B/px, lossless)</option>
+			<option value=1>RGB (3 B/px + lazy W)</option>
+			<option value=2>RGB565 (2 B/px + lazy W, fastest)</option>
+		</select><br>
 		<div id="wc">
 			Global override for Auto-calculate white:
 			<select name="AW" onchange="UI()">

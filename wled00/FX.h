@@ -521,7 +521,8 @@ class Segment {
     static uint16_t maxWidth, maxHeight;  // these define matrix width & height (max. segment dimensions)
 
   private:
-    uint32_t *pixels;                 // pixel data
+    SegPixel *pixels;                 // pixel data
+    mutable uint8_t *pixelsW;         // lazy white-channel side buffer (allocated only when W != 0 in RGB/RGB565 modes)
     unsigned _dataLen;
     uint8_t  _default_palette;        // palette number that gets assigned to pal0
     union {
@@ -589,12 +590,39 @@ class Segment {
 
     inline static void addUsedSegmentData(int len) { Segment::_usedSegmentData = max(0, int(Segment::_usedSegmentData) + len); }  // clamp negative results to 0
 
-    inline uint32_t *getPixels() const                              { return pixels; }
-    inline void     setPixelColorRaw(unsigned i, uint32_t c) const  { pixels[i] = c; }
-    inline uint32_t getPixelColorRaw(unsigned i) const              { return pixels[i]; };
+    inline SegPixel *getPixels() const                              { return pixels; }
+    void ensureWhiteBuffer() const;
+    inline void     setPixelColorRaw(unsigned i, uint32_t c) const  {
+      writeSegPixel(pixels, i, c);
+      if (segBufMode != 0) {
+        const uint8_t w = W(c);
+        if (w) { if (!pixelsW) ensureWhiteBuffer(); if (pixelsW) pixelsW[i] = w; }
+        else if (pixelsW) pixelsW[i] = 0;
+      }
+    }
+    inline uint32_t getPixelColorRaw(unsigned i) const              {
+      uint32_t c = readSegPixel(pixels, i);
+      if (pixelsW) c |= uint32_t(pixelsW[i]) << 24;
+      return c;
+    };
   #ifndef WLED_DISABLE_2D
-    inline void     setPixelColorXYRaw(unsigned x, unsigned y, uint32_t c) const  { auto XY = [](unsigned X, unsigned Y){ return X + Y*Segment::vWidth(); }; pixels[XY(x,y)] = c; }
-    inline uint32_t getPixelColorXYRaw(unsigned x, unsigned y) const              { auto XY = [](unsigned X, unsigned Y){ return X + Y*Segment::vWidth(); }; return pixels[XY(x,y)]; };
+    inline void     setPixelColorXYRaw(unsigned x, unsigned y, uint32_t c) const  {
+      auto XY = [](unsigned X, unsigned Y){ return X + Y*Segment::vWidth(); };
+      const unsigned idx = XY(x, y);
+      writeSegPixel(pixels, idx, c);
+      if (segBufMode != 0) {
+        const uint8_t w = W(c);
+        if (w) { if (!pixelsW) ensureWhiteBuffer(); if (pixelsW) pixelsW[idx] = w; }
+        else if (pixelsW) pixelsW[idx] = 0;
+      }
+    }
+    inline uint32_t getPixelColorXYRaw(unsigned x, unsigned y) const              {
+      auto XY = [](unsigned X, unsigned Y){ return X + Y*Segment::vWidth(); };
+      const unsigned idx = XY(x, y);
+      uint32_t c = readSegPixel(pixels, idx);
+      if (pixelsW) c |= uint32_t(pixelsW[idx]) << 24;
+      return c;
+    };
   #endif
     void resetIfRequired();         // sets all SEGENV variables to 0 and clears data buffer
 
@@ -644,6 +672,7 @@ class Segment {
     , aux0(0)
     , aux1(0)
     , data(nullptr)
+    , pixelsW(nullptr)
     , _dataLen(0)
     , _default_palette(6)
     , _capabilities(0)
@@ -651,7 +680,7 @@ class Segment {
     {
       DEBUGFX_PRINTF_P(PSTR("-- Creating segment: %p [%d,%d:%d,%d]\n"), this, (int)start, (int)stop, (int)startY, (int)stopY);
       // allocate render buffer (always entire segment), prefer PSRAM if DRAM is running low. Note: impact on FPS with PSRAM buffer is low (<2% with QSPI PSRAM)
-      pixels = static_cast<uint32_t*>(allocate_buffer(length() * sizeof(uint32_t), BFRALLOC_PREFER_PSRAM | BFRALLOC_NOBYTEACCESS | BFRALLOC_CLEAR));
+      pixels = static_cast<SegPixel*>(allocate_buffer(length() * segPixelBytes(), BFRALLOC_PREFER_PSRAM | BFRALLOC_NOBYTEACCESS | BFRALLOC_CLEAR));
       if (!pixels) {
         DEBUGFX_PRINTLN(F("!!! Not enough RAM for pixel buffer !!!"));
         extern byte errorFlag;
@@ -663,22 +692,7 @@ class Segment {
     Segment(const Segment &orig); // copy constructor
     Segment(Segment &&orig) noexcept; // move constructor
 
-    ~Segment() {
-      #ifdef WLED_DEBUG
-      DEBUGFX_PRINTF_P(PSTR("-- Destroying segment: %p [%d,%d:%d,%d]"), this, (int)start, (int)stop, (int)startY, (int)stopY);
-      if (name) DEBUGFX_PRINTF_P(PSTR(" %s (%p)"), name, name);
-      if (data) DEBUGFX_PRINTF_P(PSTR(" %u->(%p)"), _dataLen, data);
-      DEBUGFX_PRINTF_P(PSTR(" T[%p]"), _t);
-      DEBUGFX_PRINTLN();
-      #endif
-      clearName();
-      stopTransition();   // deallocate "_t" (transition) and with it "_segOld" note: _segOld has _t=null, see copy constructor
-      #ifdef WLED_ENABLE_GIF
-      endImagePlayback(this);
-      #endif
-      deallocateData();
-      p_free(pixels);
-    }
+    ~Segment();
 
     Segment& operator= (const Segment &orig); // copy assignment
     Segment& operator= (Segment &&orig) noexcept; // move assignment
@@ -954,6 +968,14 @@ class WS2812FX {
       _modeCount(MODE_COUNT),
       _segment_index(0),
       _mainSegment(0),
+#ifdef WLED_DISABLE_PHYSMAP
+      _invMappingTable(nullptr),
+      _invMappingSize(0),
+      _invMapPackedXY(false),
+#endif
+      _logicalLength(0),
+      _hasPanelGaps(false),
+      _hasCustomFileMap(false),
       customMappingSize(0),
       customMappingTable(nullptr),
       _lastShow(0),
@@ -1049,6 +1071,7 @@ class WS2812FX {
     inline void resume()                                      { _suspend = false; }   // will resume strip.service() execution
 
     void restartRuntime();
+    void reallocateSegmentBuffers();
     void setTransitionMode(bool start);
 
     bool checkSegmentAlignment() const;
@@ -1092,6 +1115,7 @@ class WS2812FX {
     inline uint16_t getMinShowDelay() const { return MIN_FRAME_DELAY; }   // returns minimum amount of time strip.service() can be delayed (constant)
     inline uint16_t getLength() const       { return _length; }           // returns actual amount of LEDs on a strip (2D matrix may have less LEDs than W*H)
     inline uint16_t getTransition() const   { return _transitionDur; }    // returns currently set transition duration time (in ms)
+    uint16_t findPhysicalPixel(uint16_t logIdx) const;
     inline uint16_t getMappedPixelIndex(uint16_t index) const {           // convert logical address to physical
       if (index < customMappingSize && (realtimeMode == REALTIME_MODE_INACTIVE || realtimeRespectLedMaps)) index = customMappingTable[index];
       return index;
@@ -1157,8 +1181,10 @@ class WS2812FX {
   private:
     struct SegRenderState {
       const Segment*  segO;
-      const uint32_t* pixels;
-      const uint32_t* pixelsO;
+      const SegPixel* pixels;
+      const SegPixel* pixelsO;
+      const uint8_t*  pixelsW;
+      const uint8_t*  pixelsWO;
       uint16_t start, stop;
       uint16_t nCols;
       uint16_t oCols;
@@ -1210,8 +1236,8 @@ class WS2812FX {
     inline void unlockRenderState() const {}
     inline bool isLoopTask() const { return true; }
 #endif
-    void buildFrameStates(SegRenderState* states, uint8_t capacity, const uint32_t** segPixels, uint8_t* segOpacity, uint8_t* segCCT, uint8_t &numActive, bool &uniformCCT, uint8_t &uniformCCTVal, bool &allOpaque,
-                          const uint32_t* const* modPixels = nullptr, const uint32_t* const* modOldPixels = nullptr) const;
+    void buildFrameStates(SegRenderState* states, uint8_t capacity, const SegPixel** segPixels, const uint8_t** segPixelsW, uint8_t* segOpacity, uint8_t* segCCT, uint8_t &numActive, bool &uniformCCT, uint8_t &uniformCCTVal, bool &allOpaque,
+                          const SegPixel* const* modPixels = nullptr, const SegPixel* const* modOldPixels = nullptr) const;
     uint8_t countActiveSegments() const;
     bool ensureRenderBuffers(uint8_t numSegments) const;
     bool ensureCachedStates() const;
@@ -1287,8 +1313,18 @@ class WS2812FX {
     uint8_t _segment_index;
     uint8_t _mainSegment;
 
+#ifdef WLED_DISABLE_PHYSMAP
+    uint16_t* _invMappingTable;
+    uint16_t  _invMappingSize;
+    bool      _invMapPackedXY;
+#endif
+    uint16_t  _logicalLength;
+    bool      _hasPanelGaps;
+    bool      _hasCustomFileMap;
     uint16_t  customMappingSize;
     uint16_t* customMappingTable;
+    const SegRenderState* _frameStates = nullptr;
+    uint8_t               _frameNumActive = 0;
 
     unsigned long _lastShow;
     unsigned long _lastServiceShow;

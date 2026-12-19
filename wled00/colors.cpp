@@ -128,22 +128,6 @@ uint32_t segblend_slow(uint8_t blendMode, uint32_t t, uint32_t b) {
   const FuncType func = funcs[blendMode];
   return RGBW32(func(R(t),R(b)), func(G(t),G(b)), func(B(t),B(b)), func(W(t),W(b)));
 }
-/*
- * color adjustment in HSV color space (converts RGB to HSV and back), color conversions are not 100% accurate!
- * shifts hue, increase brightness, decreases saturation (if not black)
- * note: inputs are 32bit to speed up the function, useful input value ranges are -255 to +255
- * note2: if only one hue change is needed, use CRGBW.adjust_hue() instead (much faster)
- */
-WLED_O3_ATTR void adjust_color(CRGBW& rgb, int32_t hueShift, int32_t satChange, int32_t valueChange) {
-  if(rgb.color32 == 0 && valueChange <= 0) return; // black and no value change -> return black
-  CHSV32 hsv;
-  rgb2hsv(rgb, hsv); //convert to HSV
-  hsv.h += (hueShift << 8); // shift hue (hue is 16 bits)
-  hsv.s = (int)hsv.s + satChange < 0 ? 0 : ((int)hsv.s + satChange > 255 ? 255 : (int)hsv.s + satChange);
-  hsv.v = (int)hsv.v + valueChange < 0 ? 0 : ((int)hsv.v + valueChange > 255 ? 255 : (int)hsv.v + valueChange);
-  hsv2rgb_spectrum(hsv, rgb); // convert back to RGB
-}
-
 // derived from FastLED: replacement of fastled function optimized for ESP, slightly faster, more accurate and uses less flash (~ -200bytes)
 uint32_t ColorFromPalette(const CRGBPalette16& pal, unsigned index, uint8_t brightness, TBlendType blendType) {
   if (blendType == LINEARBLEND_NOWRAP) {

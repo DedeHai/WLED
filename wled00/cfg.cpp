@@ -196,6 +196,8 @@ bool deserializeConfig(JsonObject doc, bool fromFS) {
   CJSON(strip.correctWB, hw_led["cct"]);
   CJSON(strip.cctFromRgb, hw_led[F("cr")]);
   CJSON(cctICused, hw_led[F("ic")]);
+  CJSON(segBufMode, hw_led[F("sbm")]);
+  if (segBufMode > 2) segBufMode = 0;
   uint8_t cctBlending = hw_led[F("cb")] | Bus::getCCTBlend();
   Bus::setCCTBlend(cctBlending);
   unsigned targetFPS = hw_led["fps"] | WLED_FPS;
@@ -1058,6 +1060,7 @@ void serializeConfig(JsonObject root) {
   setConfigValue(hw_led, "cct", strip.correctWB);
   setConfigValue(hw_led, F("cr"), strip.cctFromRgb);
   setConfigValue(hw_led, F("ic"), cctICused);
+  setConfigValue(hw_led, F("sbm"), segBufMode);
   setConfigValue(hw_led, F("cb"), Bus::getCCTBlend());
   setConfigValue(hw_led, "fps", strip.getTargetFps());
   setConfigValue(hw_led, F("rgbwm"), Bus::getGlobalAWMode()); // global auto white mode override

@@ -220,6 +220,13 @@ void handleSettingsSet(AsyncWebServerRequest *request, byte subPage)
     strip.correctWB = request->hasArg(F("CCT"));
     strip.cctFromRgb = request->hasArg(F("CR"));
     cctICused = request->hasArg(F("IC"));
+    if (request->hasArg(F("SBM"))) {
+      int sbm = request->arg(F("SBM")).toInt();
+      if (sbm >= 0 && sbm <= 2 && (uint8_t)sbm != segBufMode) {
+        segBufMode = (uint8_t)sbm;
+        strip.reallocateSegmentBuffers();
+      }
+    }
     uint8_t cctBlending = request->arg(F("CB")).toInt();
     Bus::setCCTBlend(cctBlending);
     Bus::setGlobalAWMode(request->arg(F("AW")).toInt());
