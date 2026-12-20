@@ -261,4 +261,154 @@ _highint_stack_switch:
 ld_include_hli_vectors_rmt:
 
 #endif // CONFIG_BTDM_CTRL_HLI
-#endif // XTensa
+
+#elif defined(__riscv) && defined(ARDUINO_ARCH_ESP32)
+
+#include "sdkconfig.h"
+#if defined(CONFIG_IDF_TARGET_ESP32C3)
+
+#include "soc/soc.h"
+#if CONFIG_ESP_SYSTEM_HW_STACK_GUARD
+#include "hal/assist_debug_ll.h"
+#endif
+
+#if ETS_INT_WDT_INUM != 24
+    #error "ETS_INT_WDT_INUM expected to be 24"
+#endif
+
+#if CONFIG_ESP_SYSTEM_MEMPROT_FEATURE
+    #define RMT_C3_MEMPROT_ISR _panic_handler
+#else
+    #define RMT_C3_MEMPROT_ISR _interrupt_handler
+#endif
+
+#if CONFIG_ESP_SYSTEM_HW_STACK_GUARD
+    #define RMT_C3_ASTDBG_ISR _panic_handler
+#else
+    #define RMT_C3_ASTDBG_ISR _interrupt_handler
+#endif
+
+/* Private ISR stack size (16-byte aligned per rv32 ABI). */
+#define RMT_C3_INTR_STACK_SIZE  512
+
+    .extern _interrupt_handler
+    .extern _panic_handler
+    .extern NeoEsp32RmtMethodISR
+
+    /* Private DRAM stack and caller-saved register save area. */
+    .section .bss
+    .balign 16
+_rmt_c3_intr_stack:
+    .space  RMT_C3_INTR_STACK_SIZE
+_rmt_c3_intr_stack_top:
+
+    .balign 4
+    .global _rmt_c3_save_ctx
+_rmt_c3_save_ctx:
+    .space  72  /* 17 GPRs (68 B) + saved ASSIST_DEBUG_CORE_0_MONITOR_REG (4 B) */
+
+    /* Custom 256-byte-aligned MTVEC table in IRAM (compile-time constant so MEMPROT
+     * write-protection on IRAM is never violated). Identical to IDF vectors_intc.S
+     * except CPU interrupt 31 jumps directly to _rmt_c3_highint, bypassing FreeRTOS. */
+    .section .iram1,"ax"
+    .balign 0x100
+    .option push
+    .option norvc
+    .option norelax
+    .global _rmt_c3_vector_table
+    .type   _rmt_c3_vector_table, @function
+_rmt_c3_vector_table:
+    j _panic_handler            /* 0: Exception entry */
+    .rept 23
+    j _interrupt_handler        /* 1..23: Standard IDF/FreeRTOS interrupts */
+    .endr
+    j _panic_handler            /* 24: ETS_INT_WDT_INUM */
+    j _panic_handler            /* 25: ETS_CACHEERR_INUM */
+    j RMT_C3_MEMPROT_ISR        /* 26: ETS_MEMPROT_ERR_INUM */
+    j RMT_C3_ASTDBG_ISR         /* 27: ETS_ASSIST_DEBUG_INUM */
+    .rept 3
+    j _interrupt_handler        /* 28..30: Standard IDF/FreeRTOS interrupts */
+    .endr
+    j _rmt_c3_highint           /* 31: Dedicated high-priority RMT ISR (RTOS-bypassing) */
+    .size _rmt_c3_vector_table, .-_rmt_c3_vector_table
+    .option pop
+
+    /* RTOS-invisible high-priority RMT ISR trampoline for ESP32-C3 (INTC).
+     * Runs with mstatus.MIE = 0 throughout: no nesting, no FreeRTOS calls or state touched.
+     * Requires mscratch == &_rmt_c3_save_ctx (initialized by RmtHiDriver::Install). */
+    .align  4
+    .global _rmt_c3_highint
+    .type   _rmt_c3_highint, @function
+_rmt_c3_highint:
+    /* Swap t0 with mscratch (&_rmt_c3_save_ctx) without touching sp or any other GPR. */
+    csrrw   t0, mscratch, t0
+    sw      t1,  4(t0)
+    sw      t2,  8(t0)
+    /* Recover interrupted t0 and immediately restore mscratch = &_rmt_c3_save_ctx. */
+    csrrw   t1, mscratch, t0
+    sw      t1,  0(t0)
+
+    /* Save remaining caller-saved GPRs + interrupted sp (s0..s11 are callee-saved by C ABI). */
+    sw      ra, 12(t0)
+    sw      sp, 16(t0)
+    sw      t3, 20(t0)
+    sw      t4, 24(t0)
+    sw      t5, 28(t0)
+    sw      t6, 32(t0)
+    sw      a0, 36(t0)
+    sw      a1, 40(t0)
+    sw      a2, 44(t0)
+    sw      a3, 48(t0)
+    sw      a4, 52(t0)
+    sw      a5, 56(t0)
+    sw      a6, 60(t0)
+    sw      a7, 64(t0)
+
+#if CONFIG_ESP_SYSTEM_HW_STACK_GUARD
+    /* Pause HW stack-spill monitor BEFORE switching sp to private DRAM stack,
+     * preserving the exact prior register value. */
+    li      t1, ASSIST_DEBUG_CORE_0_MONITOR_REG
+    lw      t2, 0(t1)
+    sw      t2, 68(t0)
+    andi    t2, t2, ~ASSIST_DEBUG_SP_SPILL_BITS
+    sw      t2, 0(t1)
+    fence
+#endif
+
+    /* Switch to private 16-byte-aligned DRAM stack and invoke C ISR handler. */
+    la      sp, _rmt_c3_intr_stack_top
+    li      a0, 0
+    call    NeoEsp32RmtMethodISR
+
+    /* Restore interrupted sp BEFORE restoring HW stack-spill monitor. */
+    la      t0, _rmt_c3_save_ctx
+    lw      sp, 16(t0)
+
+#if CONFIG_ESP_SYSTEM_HW_STACK_GUARD
+    li      t1, ASSIST_DEBUG_CORE_0_MONITOR_REG
+    lw      t2, 68(t0)
+    sw      t2, 0(t1)
+#endif
+
+    /* Restore caller-saved GPRs (t0 last) and return atomically via mret. */
+    lw      ra, 12(t0)
+    lw      t3, 20(t0)
+    lw      t4, 24(t0)
+    lw      t5, 28(t0)
+    lw      t6, 32(t0)
+    lw      a0, 36(t0)
+    lw      a1, 40(t0)
+    lw      a2, 44(t0)
+    lw      a3, 48(t0)
+    lw      a4, 52(t0)
+    lw      a5, 56(t0)
+    lw      a6, 60(t0)
+    lw      a7, 64(t0)
+    lw      t2,  8(t0)
+    lw      t1,  4(t0)
+    lw      t0,  0(t0)
+    mret
+    .size _rmt_c3_highint, .-_rmt_c3_highint
+
+#endif // CONFIG_IDF_TARGET_ESP32C3
+#endif // __XTENSA__ / __riscv

@@ -8,8 +8,8 @@ by @willmmiles, 2026
 
 #include "esp_idf_version.h"
 
-// Use the fast refill driver on Xtensa targets (ESP32/S2/S3, assembly-bridged high-level ISR)
-// and the normal-priority ISR path on RISC-V targets (C3/C5/C6/H2).
+// Use the fast refill driver with assembly-bridged high-level ISR on Xtensa (ESP32/S2/S3) and ESP32-C3,
+// and the normal-priority ISR path on other RISC-V targets (C5/C6/H2).
 // C5 and H2 share the C6 RMT register layout; P4 uses a newer RMT IP and is not supported.
 #if (defined(CONFIG_IDF_TARGET_ESP32) || defined(CONFIG_IDF_TARGET_ESP32S2) || defined(CONFIG_IDF_TARGET_ESP32S3) || (defined(CONFIG_IDF_TARGET_ESP32C3) || defined(CONFIG_IDF_TARGET_ESP32C5) || defined(CONFIG_IDF_TARGET_ESP32C6) || defined(CONFIG_IDF_TARGET_ESP32H2)))
 #define WLEDPB_USE_RMTHI

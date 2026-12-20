@@ -95,7 +95,7 @@ constexpr size_t  WLED_MAX_USERMOD_PALETTES     = WLED_USERMOD_PALETTE_ID_BASE -
     #define WLED_MAX_BB_CHANNELS 0          // max parallel BitBang channels, 0 means unused (saves some flash and RAM)
     #define WLED_PLATFORM_ID 1              // used in UI to distinguish ESP type in UI, needs a proper fix!
   #elif defined(CONFIG_IDF_TARGET_ESP32C3)
-    #define WLED_MAX_RMT_CHANNELS 1         // hardware has 2 RMT output channels, using both causes flickering (ISR latency) so we only allow one
+    #define WLED_MAX_RMT_CHANNELS 2         // hardware has 2 RMT output channels (high-priority RTOS-bypassing ISR in ESP32RmtHI.S)
     #define WLED_MAX_PARHW_CHANNELS 4       // uses SPI hardware in 4x parallel output
     #define WLED_MAX_BB_CHANNELS 8          // max parallel BitBang channels
     #define WLED_PLATFORM_ID 2              // used in UI to distinguish ESP types, needs a proper fix!

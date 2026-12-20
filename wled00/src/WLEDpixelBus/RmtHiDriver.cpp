@@ -16,6 +16,11 @@ IDF V5 support: rmt_ll compatibility layer, no legacy driver dependency
 
 #ifdef __riscv
 #include "riscv/interrupt.h"
+#if defined(CONFIG_IDF_TARGET_ESP32C3)
+#include "esp_cpu.h"
+#include "esp_rom_sys.h"
+#include "riscv/rv_utils.h"
+#endif
 #endif
 
 // ---- IDF V5 compatibility layer ----
@@ -36,12 +41,13 @@ extern "C" volatile rmt_item32_t RMTMEM[RMT_CHANNEL_MAX * RMT_MEM_ITEM_NUM];
 #define RMTMEM_WORD(chan, idx) RMTMEM[(chan) * RMT_MEM_ITEM_NUM + (idx)]
 
 // the per-event interrupt helpers were removed in IDF5, map them to the generic mask-based functions
-static inline void rmt_ll_enable_tx_end_interrupt(rmt_dev_t *dev, uint32_t channel, bool enable)   { rmt_ll_enable_interrupt(dev, RMT_LL_EVENT_TX_DONE(channel), enable); }
-static inline void rmt_ll_enable_tx_err_interrupt(rmt_dev_t *dev, uint32_t channel, bool enable)   { rmt_ll_enable_interrupt(dev, RMT_LL_EVENT_TX_ERROR(channel), enable); }
-static inline void rmt_ll_enable_tx_thres_interrupt(rmt_dev_t *dev, uint32_t channel, bool enable) { rmt_ll_enable_interrupt(dev, RMT_LL_EVENT_TX_THRES(channel), enable); }
-static inline void rmt_ll_clear_tx_end_interrupt(rmt_dev_t *dev, uint32_t channel)   { rmt_ll_clear_interrupt_status(dev, RMT_LL_EVENT_TX_DONE(channel)); }
-static inline void rmt_ll_clear_tx_err_interrupt(rmt_dev_t *dev, uint32_t channel)   { rmt_ll_clear_interrupt_status(dev, RMT_LL_EVENT_TX_ERROR(channel)); }
-static inline void rmt_ll_clear_tx_thres_interrupt(rmt_dev_t *dev, uint32_t channel) { rmt_ll_clear_interrupt_status(dev, RMT_LL_EVENT_TX_THRES(channel)); }
+// always_inline ensures -Os never emits out-of-line flash copies called from the IRAM ISR
+__attribute__((always_inline)) static inline void rmt_ll_enable_tx_end_interrupt(rmt_dev_t *dev, uint32_t channel, bool enable)   { rmt_ll_enable_interrupt(dev, RMT_LL_EVENT_TX_DONE(channel), enable); }
+__attribute__((always_inline)) static inline void rmt_ll_enable_tx_err_interrupt(rmt_dev_t *dev, uint32_t channel, bool enable)   { rmt_ll_enable_interrupt(dev, RMT_LL_EVENT_TX_ERROR(channel), enable); }
+__attribute__((always_inline)) static inline void rmt_ll_enable_tx_thres_interrupt(rmt_dev_t *dev, uint32_t channel, bool enable) { rmt_ll_enable_interrupt(dev, RMT_LL_EVENT_TX_THRES(channel), enable); }
+__attribute__((always_inline)) static inline void rmt_ll_clear_tx_end_interrupt(rmt_dev_t *dev, uint32_t channel)   { rmt_ll_clear_interrupt_status(dev, RMT_LL_EVENT_TX_DONE(channel)); }
+__attribute__((always_inline)) static inline void rmt_ll_clear_tx_err_interrupt(rmt_dev_t *dev, uint32_t channel)   { rmt_ll_clear_interrupt_status(dev, RMT_LL_EVENT_TX_ERROR(channel)); }
+__attribute__((always_inline)) static inline void rmt_ll_clear_tx_thres_interrupt(rmt_dev_t *dev, uint32_t channel) { rmt_ll_clear_interrupt_status(dev, RMT_LL_EVENT_TX_THRES(channel)); }
 
 // renamed in IDF5
 static inline void rmt_ll_tx_enable_pingpong(rmt_dev_t *dev, uint32_t channel, bool enable) { rmt_ll_tx_enable_wrap(dev, channel, enable); }
@@ -98,10 +104,21 @@ extern "C" void ld_include_hli_vectors_rmt();   // an object with an address, bu
 #include "soc/periph_defs.h"
 #endif
 
+#if defined(CONFIG_IDF_TARGET_ESP32C3)
+// ESP32-C3 uses a dedicated MTVEC slot (IRQ 31, priority 5 > RVHAL_EXCM_LEVEL=4) routed to
+// _rmt_c3_highint in ESP32RmtHI.S so it bypasses _interrupt_handler / FreeRTOS completely.
+#define RMT_C3_USE_CUSTOM_HLI
+#define RMT_C3_HI_INTNO       31  // Dedicated slot in _rmt_c3_vector_table (free on C3)
+#define RMT_C3_HI_PRIORITY    5   // Above RVHAL_EXCM_LEVEL (4); never blocked by FreeRTOS critical sections
+#define RMT_C3_INT_DISABLED   6   // INT_MUX_DISABLED_INTNO on ESP32-C3
+extern "C" void _rmt_c3_vector_table(void);
+extern "C" uint32_t _rmt_c3_save_ctx[];
+static uint32_t savedMtvec = 0;
+#else
 // Select level flag
 #if defined(__riscv)
-// RISCV chips don't block interrupts while scheduling; all we need to do is be higher than the WiFi ISR
-#define INT_LEVEL_FLAG ESP_INTR_FLAG_LEVEL3 // on RISC-V, higher-level interrupts are not RTOS-safe  TODO: may need revisiting
+// Other RISC-V targets (C5/C6/H2): stay below RVHAL_EXCM_LEVEL since they share IDF's RTOS ISR dispatcher
+#define INT_LEVEL_FLAG ESP_INTR_FLAG_LEVEL3
 #elif defined(CONFIG_ESP_SYSTEM_CHECK_INT_LEVEL_5)
 #define INT_LEVEL_FLAG ESP_INTR_FLAG_LEVEL4
 #else
@@ -114,6 +131,7 @@ extern "C" void ld_include_hli_vectors_rmt();   // an object with an address, bu
 #define HI_IRQ_HANDLER NeoEsp32RmtMethodISR
 #define HI_IRQ_HANDLER_ARG nullptr
 #endif
+#endif  /* CONFIG_IDF_TARGET_ESP32C3 */
 #endif  /* CONFIG_BTDM_CTRL_HLI */
 
 
@@ -222,6 +240,20 @@ extern "C" void IRAM_ATTR NeoEsp32RmtMethodISR(void *arg) {
   // Tx threshold interrupt
   uint32_t status = rmt_ll_get_tx_thres_interrupt_status(&RMT);
   while (status) {
+#if defined(__riscv)
+    // Avoid __builtin_ffs() on rv32imc (no Zbb ctz): libgcc's __ctzsi2 may reside in flash
+    // and would fault if this IRAM ISR fires while SPI flash cache is disabled.
+    for (uint8_t channel = 0; status; ++channel, status >>= 1) {
+      if (!(status & 1u)) continue;
+      if (driverState[channel]) {
+        NeoEsp32RmtHIChannelState& state = *driverState[channel];
+        RmtFillBuffer(channel, &state.txDataCurrent, state.txDataEnd, state.rmtBit0, state.rmtBit1, &state.rmtOffset, 0, state.batchSize);
+      } else {
+        rmt_ll_tx_stop(&RMT, channel);
+      }
+      rmt_ll_clear_tx_thres_interrupt(&RMT, channel);
+    }
+#else
     uint8_t channel = __builtin_ffs(status) - 1;
     if (driverState[channel]) {
       // Normal case
@@ -232,6 +264,7 @@ extern "C" void IRAM_ATTR NeoEsp32RmtMethodISR(void *arg) {
       rmt_ll_tx_stop(&RMT, channel);
     }
     rmt_ll_clear_tx_thres_interrupt(&RMT, channel);
+#endif
     status = rmt_ll_get_tx_thres_interrupt_status(&RMT);
   }
 };
@@ -292,13 +325,29 @@ esp_err_t RmtHiDriver::Install(uint8_t channel, uint32_t rmtBit0, uint32_t rmtBi
   RMT.int_clr.val = 0xFFFFFFFF;
 
   // Bind interrupt handler
-#if defined(CONFIG_BTDM_CTRL_HLI)
+#if defined(CONFIG_BTDM_CTRL_HLI) && !defined(__riscv)
   // Bluetooth driver has taken the empty high-priority interrupt.  Fortunately, it allows us to
   // hook up another handler.
   err = hli_intr_register(NeoEsp32RmtMethodISR, nullptr, (uintptr_t) &RMT.int_st, 0xFF000000);
   // 25 is the magic number of the bluetooth ISR on ESP32 - see soc/soc.h.
   intr_matrix_set(esp_cpu_get_core_id(), ETS_RMT_INTR_SOURCE, 25);
   ESP_INTR_ENABLE(25);
+#elif defined(RMT_C3_USE_CUSTOM_HLI)
+  // Reserve CPU interrupt 31 in IDF's allocator so no other driver can claim it, then switch
+  // MTVEC to our IRAM vector table where slot 31 bypasses FreeRTOS directly into _rmt_c3_highint.
+  err = esp_intr_reserve(RMT_C3_HI_INTNO, 0);
+  if (err == ESP_OK) {
+    const unsigned oldMstatus = RV_CLEAR_CSR(mstatus, MSTATUS_MIE);
+    esp_cpu_intr_disable(1u << RMT_C3_HI_INTNO);
+    RV_WRITE_CSR(mscratch, (uintptr_t)_rmt_c3_save_ctx);
+    if (!savedMtvec) savedMtvec = RV_READ_CSR(mtvec);
+    RV_WRITE_CSR(mtvec, ((uintptr_t)_rmt_c3_vector_table) | 1u); // bit 0 = vectored mode
+    esp_rom_route_intr_matrix(0, ETS_RMT_INTR_SOURCE, RMT_C3_HI_INTNO);
+    esp_cpu_intr_set_type(RMT_C3_HI_INTNO, ESP_CPU_INTR_TYPE_LEVEL);
+    esp_cpu_intr_set_priority(RMT_C3_HI_INTNO, RMT_C3_HI_PRIORITY);
+    esp_cpu_intr_enable(1u << RMT_C3_HI_INTNO);
+    RV_SET_CSR(mstatus, oldMstatus & MSTATUS_MIE);
+  }
 #else
   // Use the platform code to allocate the interrupt
 #if defined(__XTENSA__)
@@ -370,23 +419,37 @@ esp_err_t  RmtHiDriver::Uninstall(uint8_t channel) {
 
   WaitForTxDone(channel, 10000 / portTICK_PERIOD_MS);
 
-  // Done or not, we're out of here
-  rmt_ll_tx_stop(&RMT, channel);
+  // Done or not, we're out of here: disable & clear IRQ before freeing state
   rmt_ll_enable_tx_thres_interrupt(&RMT, channel, false);
+  rmt_ll_tx_stop(&RMT, channel);
+  rmt_ll_clear_tx_thres_interrupt(&RMT, channel);
   driverState[channel] = nullptr;
   heap_caps_free(state);
 
-#if !defined(CONFIG_BTDM_CTRL_HLI)  /* Cannot unbind from bluetooth ISR */
+#if !defined(CONFIG_BTDM_CTRL_HLI) || defined(__riscv)  /* Cannot unbind from bluetooth ISR on classic ESP32 */
   // Turn off the driver ISR and release global state if none are left
   for (uint8_t channelIndex = 0; channelIndex < RMT_CHANNEL_MAX; ++channelIndex) {
   if (driverState[channelIndex]) return ESP_OK; // done
   }
 
+#if defined(RMT_C3_USE_CUSTOM_HLI)
+  {
+    const unsigned oldMstatus = RV_CLEAR_CSR(mstatus, MSTATUS_MIE);
+    esp_cpu_intr_disable(1u << RMT_C3_HI_INTNO);
+    esp_rom_route_intr_matrix(0, ETS_RMT_INTR_SOURCE, RMT_C3_INT_DISABLED);
+    if (savedMtvec) {
+      RV_WRITE_CSR(mtvec, savedMtvec);
+      savedMtvec = 0;
+    }
+    RV_SET_CSR(mstatus, oldMstatus & MSTATUS_MIE);
+  }
+#else
   esp_intr_free(isrHandle);
+#endif
 
   heap_caps_free(driverState);
   driverState = nullptr;
-#endif /* !defined(CONFIG_BTDM_CTRL_HLI) */
+#endif /* !defined(CONFIG_BTDM_CTRL_HLI) || defined(__riscv) */
 
   return ESP_OK;
 }
