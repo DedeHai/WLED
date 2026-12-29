@@ -143,12 +143,7 @@ void notify(byte callMode, bool followUp)
   //next value to be added has index: udpOut[offs + 0]
 
 #ifndef WLED_DISABLE_ESPNOW
-  if (enableESPNow && useESPNowSync && statusESPNow == ESP_NOW_STATE_ON) {
-    const size_t activeLen = 41 + s * UDP_SEG_SIZE;
-    if (!wled::espNow.sendSync(udpOut, activeLen, false)) {
-      DEBUG_PRINTLN(F("ESP-NOW sending sync failed."));
-    }
-  }
+  wled::espNow.sendSync(udpOut, 41 + s * UDP_SEG_SIZE);
   if (udpConnected) 
 #endif
   {
@@ -517,16 +512,15 @@ void handleNotifications()
     return;
   }
 
+  #ifndef WLED_DISABLE_ESPNOW
+  if (udpIn[0] == 0 && !wled::espNow.onUdpSync(udpIn, len)) return; // forwards to ESP-NOW if needed, ignore if already received by ESP-NOW
+  #endif
+
   //wled notifier, ignore if realtime packets active
   if (udpIn[0] == 0 && !realtimeMode && receiveGroups)
   {
     DEBUG_PRINTF_P(PSTR("UDP notification from: %d.%d.%d.%d\n"), notifierUdp.remoteIP()[0], notifierUdp.remoteIP()[1], notifierUdp.remoteIP()[2], notifierUdp.remoteIP()[3]);
     parseNotifyPacket(udpIn);
-    #ifndef WLED_DISABLE_ESPNOW
-    if (enableESPNow && useESPNowSync && statusESPNow == ESP_NOW_STATE_ON) {
-      wled::espNow.relayUdpSync(udpIn, len);
-    }
-    #endif
     return;
   }
 
@@ -858,13 +852,12 @@ void espNowSentCB(uint8_t* address, uint8_t status) {
     DEBUG_PRINTF_P(PSTR("Message sent to " MACSTR ", status: %d\n"), MAC2STR(address), status);
 }
 
-// Called from wled::espNow.loop() on main loopTask once a complete ESP-NOW sync payload is reassembled
+// called by espNow.loop() if a notifier packet was received by ESP-NOW, delayMs: time it took to relay it
 void espNowSyncCB(const uint8_t* payload, size_t len, uint16_t delayMs) {
-  if (!payload || len < 41) return;
-  parseNotifyPacket(payload, true, static_cast<uint16_t>(PRESUMED_NETWORK_DELAY + delayMs));
+  if (!realtimeMode && receiveGroups) parseNotifyPacket(payload, true, PRESUMED_NETWORK_DELAY + delayMs);
 }
 
-// ESP-NOW message receive callback function (runs on Wi-Fi driver task)
+// ESP-NOW message receive callback function (runs in WiFi task)
 void espNowReceiveCB(uint8_t* address, uint8_t* data, uint8_t len, signed int rssi, bool broadcast) {
   formatHexBytes(address, 6, last_signal_src);
 
@@ -877,8 +870,8 @@ void espNowReceiveCB(uint8_t* address, uint8_t* data, uint8_t len, signed int rs
   // usermods hook can override processing
   if (UsermodManager::onEspNowMessage(address, data, len)) return;
 
-  // Hand off WLED v2 ('w','E') and legacy ('W') sync/beacon frames to main loop via lock-free SPSC queue
-  if (wled::espNow.enqueueRx(address, data, len, static_cast<int8_t>(rssi), broadcast)) return;
+  // sync frames are processed in the main loop
+  if (broadcast && wled::espNow.enqueueRx(address, data, len, rssi)) return;
 
   bool knownRemote = false;
   for (const auto& mac : linked_remotes) {
